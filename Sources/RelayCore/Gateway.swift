@@ -172,12 +172,12 @@ import Foundation
                 guard peers.count < 8 else { throw RelayError.message("Connection limit reached.") }
                 // Query the work account's policy without enabling its native Remote transport.
                 let check = ProcessChannel()
-                try check.start(executable: paths.cli, arguments: ["app-server", "proxy", "--sock", paths.socket.path])
+                try check.connect(socket: paths.socket)
                 defer { check.close() }
                 _ = try await check.initialize(name: "relay_policy_check")
                 _ = try await check.call("remoteControl/status/read")
                 let peer = ProcessChannel()
-                try peer.start(executable: paths.cli, arguments: ["app-server", "proxy", "--sock", paths.socket.path])
+                try peer.connect(socket: paths.socket)
                 peers[key] = peer
                 peer.onMessage = { [weak self, weak peer] response in
                     guard let self, self.peers[key] === peer else { return }

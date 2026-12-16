@@ -38,30 +38,14 @@ public enum JSON: Codable, Equatable, Sendable {
 
 public struct RelayPaths {
     public let root: URL
-    public init(root: URL? = nil) {
+    public let codex: CodexCLI
+    public init(root: URL? = nil, codex: CodexCLI = CodexCLI()) {
+        self.codex = codex
         self.root = root ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Codex Profiles/Remote")
     }
     public var identity: URL { root.appendingPathComponent("Identity", isDirectory: true) }
     public var socket: URL { root.appendingPathComponent("run/runtime.sock") }
     public var runtimePID: URL { root.appendingPathComponent("run/runtime.pid") }
-    public var cliCandidates: [String] {
-        var candidates: [String] = []
-        if let path = ProcessInfo.processInfo.environment["CODEX_PROFILES_CLI"],
-           FileManager.default.isExecutableFile(atPath: path) { candidates.append(path) }
-        candidates += ["/Applications/ChatGPT.app", "/Applications/Codex.app"].flatMap { app in
-            [
-                app + "/Contents/Resources/codex-cli/bin/codex",
-                app + "/Contents/Resources/codex-cli/bin/../CodexCLI.app/Contents/MacOS/codex",
-                app + "/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-                app + "/Contents/Resources/codex",
-            ]
-        }
-        return candidates
-    }
-    public var cli: String {
-        cliCandidates.first { FileManager.default.isExecutableFile(atPath: $0) }
-            ?? "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
-    }
     public func prepare() throws {
         for url in [root, identity, socket.deletingLastPathComponent()] {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -108,7 +92,9 @@ public enum Vault {
 public struct AccountProfile {
     public let auth: Data
     public let accountID: String
-    public let email: String
+    public let accessToken: String
+    public let email: String?
+    public let userID: String?
     public init(data: Data) throws {
         let value = try JSON(data: data)
         let raw: Data
@@ -120,9 +106,20 @@ public struct AccountProfile {
         guard let id = auth["tokens"]["account_id"].string, !id.isEmpty,
               let token = auth["tokens"]["access_token"].string, !token.isEmpty,
               token.utf8.count < 32768 else { throw RelayError.message("Choose a ChatGPT .codexprofile.json or auth.json file.") }
-        self.auth = raw; accountID = id
+        self.auth = raw; accountID = id; accessToken = token
         let claims = Self.claims(auth["tokens"]["id_token"].string ?? "")
-        email = claims["email"].string ?? "ChatGPT account"
+        let access = Self.claims(token)
+        email = claims["email"].string ?? access["https://api.openai.com/profile"]["email"].string
+        userID = claims["https://api.openai.com/auth"]["chatgpt_user_id"].string
+            ?? access["https://api.openai.com/auth"]["chatgpt_user_id"].string
+    }
+
+    public func matches(_ response: JSON) -> Bool {
+        guard response["account"]["type"].string == "chatgpt" else { return false }
+        if let workspace = response["workspaceRouting"]["chatgptAccountId"].string, workspace != accountID { return false }
+        if let userID, let reported = response["userId"].string { return !userID.isEmpty && userID == reported }
+        guard let email, !email.isEmpty else { return false }
+        return response["account"]["email"].string?.lowercased() == email.lowercased()
     }
     public static func claims(_ token: String) -> JSON {
         let parts = token.split(separator: "."); guard parts.count == 3 else { return .null }

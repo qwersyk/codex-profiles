@@ -12,13 +12,15 @@ APP_DIR="$DIST_DIR/$APP_NAME.app"
 
 mkdir -p "$ASSETS_DIR" "$DIST_DIR"
 rm -rf "$ICONSET_DIR" "$ICON_PATH"
-SWIFT_BUILD_ARGS=()
-SWIFTC_ARGS=()
-if [[ -n "${CODEX_PROFILES_SDK:-}" ]]; then
-    SWIFT_BUILD_ARGS=(--sdk "$CODEX_PROFILES_SDK" --build-system native)
-    SWIFTC_ARGS=(-sdk "$CODEX_PROFILES_SDK")
+# With Command Line Tools, Swift Build can stamp the deployment target as
+# LC_BUILD_VERSION.sdk. AppKit then selects its legacy window appearance.
+SDK="${CODEX_PROFILES_SDK:-$(xcrun --sdk macosx --show-sdk-path)}"
+SDK_VERSION="$(xcrun --sdk "$SDK" --show-sdk-version)"
+SWIFT_BUILD_ARGS=(--sdk "$SDK")
+if [[ -n "${CODEX_PROFILES_SDK:-}" || "$(xcode-select -p)" == */CommandLineTools ]]; then
+    SWIFT_BUILD_ARGS+=(--build-system native)
 fi
-swiftc "${SWIFTC_ARGS[@]}" -framework AppKit -o "$ASSETS_DIR/icon-generator" "$ROOT_DIR/Scripts/generate_icon.swift"
+swiftc -sdk "$SDK" -framework AppKit -o "$ASSETS_DIR/icon-generator" "$ROOT_DIR/Scripts/generate_icon.swift"
 "$ASSETS_DIR/icon-generator" "$ICONSET_DIR" "$ICON_PATH"
 rm "$ASSETS_DIR/icon-generator"
 
@@ -26,6 +28,13 @@ cd "$ROOT_DIR"
 swift build "${SWIFT_BUILD_ARGS[@]}" -c release --product "$EXEC_NAME"
 swift build "${SWIFT_BUILD_ARGS[@]}" -c release --product relay-cli
 BIN_DIR="$(swift build "${SWIFT_BUILD_ARGS[@]}" -c release --show-bin-path)"
+
+LINKED_SDK="$(otool -l "$BIN_DIR/$EXEC_NAME" | awk '$1 == "cmd" { build = ($2 == "LC_BUILD_VERSION") } build && $1 == "sdk" { print $2 }')"
+if [[ -z "$LINKED_SDK" || "${LINKED_SDK%%.*}" != "${SDK_VERSION%%.*}" ]]; then
+    echo "Expected macOS SDK $SDK_VERSION, but the app was linked with ${LINKED_SDK:-an unknown SDK}. Set CODEX_PROFILES_SDK to an installed macOS SDK path and rebuild." >&2
+    exit 1
+fi
+echo "Linked macOS SDK $LINKED_SDK"
 
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Helpers"
@@ -73,9 +82,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
     <key>NSHumanReadableCopyright</key>
     <string>qwersyk</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0</string>
+    <string>2.1</string>
     <key>CFBundleVersion</key>
-    <string>17</string>
+    <string>18</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>

@@ -17,8 +17,5 @@ swiftc "${SDK_ARGS[@]}" -I "$ROOT_DIR/.build/tests" -L "$ROOT_DIR/.build/tests" 
     "$ROOT_DIR/Sources/CodexProfilesApp/RemoteView.swift" \
     "$ROOT_DIR/Sources/CodexProfilesApp/SessionRenewal.swift" \
     "$ROOT_DIR/Sources/CodexProfilesApp/AccountUsage.swift" \
-    "$ROOT_DIR/Tests/CodexProfilesTests/ProfileStoreTests.swift" \
-    "$ROOT_DIR/Tests/CodexProfilesTests/SessionRenewalTests.swift" \
-    "$ROOT_DIR/Tests/CodexProfilesTests/RemoteTests.swift" \
-    "$ROOT_DIR/Tests/CodexProfilesTests/AccountPickerTests.swift"
+    "$ROOT_DIR"/Tests/CodexProfilesTests/*.swift
 "$ROOT_DIR/.build/tests/profile-tests"

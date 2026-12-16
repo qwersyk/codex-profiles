@@ -12,15 +12,13 @@ import RelayCore
     var onFailure: ((String) -> Void)?
 
     private func tokenParams(_ data: Data) throws -> JSON {
-        let auth = try JSON(data: data)
         let profile = try AccountProfile(data: data)
-        guard let access = auth["tokens"]["access_token"].string,
-              let expiry = SessionMetadata(data: data).expiresAt,
+        guard let expiry = SessionMetadata(data: data).expiresAt,
               expiry > Date().addingTimeInterval(60) else {
             throw RelayError.message("Renew this profile before switching without restart.")
         }
         return .object(["type": .string("chatgptAuthTokens"),
-                        "accessToken": .string(access), "chatgptAccountId": .string(profile.accountID)])
+                        "accessToken": .string(profile.accessToken), "chatgptAccountId": .string(profile.accountID)])
     }
 
     func switchAccount(to id: UUID, data: Data, previousID: UUID, previous: Data,
@@ -32,9 +30,7 @@ import RelayCore
         let rollback = try tokenParams(previous)
         let connection = try await connect(paths)
         let current = try await connection.call("account/read", .object(["refreshToken": .bool(false)]))
-        let expectedEmail = try AccountProfile(data: previous).email
-        guard current["account"]["type"].string == "chatgpt",
-              current["account"]["email"].string?.lowercased() == expectedEmail.lowercased() else {
+        guard try AccountProfile(data: previous).matches(current) else {
             throw RelayError.message("The running account does not match the saved current profile. Use Switch with Restart to synchronize them.")
         }
         try await requireIdle(connection)
@@ -42,11 +38,14 @@ import RelayCore
         do {
             try await login(target, on: connection)
             let account = try await connection.call("account/read", .object(["refreshToken": .bool(false)]))
-            let expected = try AccountProfile(data: data).email
-            guard account["account"]["email"].string?.lowercased() == expected.lowercased() else {
+            let expected = try AccountProfile(data: data)
+            guard expected.matches(account) else {
                 throw RelayError.message("The runtime did not confirm the selected account.")
             }
-            _ = try await connection.call("account/rateLimits/read")
+            let limits = try await connection.call("account/rateLimits/read")
+            if let workspace = limits["accountId"].string, workspace != expected.accountID {
+                throw SessionRenewalError.wrongAccount
+            }
             try commit()
             profileID = id
             accountID = target["chatgptAccountId"].string
@@ -83,7 +82,7 @@ import RelayCore
                 self.onFailure?("Live authentication disconnected. Use Switch with Restart before continuing.")
             }
         }
-        try connection.start(executable: paths.cli, arguments: ["app-server", "proxy", "--sock", paths.socket.path])
+        try connection.connect(socket: paths.socket)
         do { _ = try await connection.initialize(name: "profiles_live_switch") }
         catch { connection.close(); throw RelayError.message("Shared runtime unavailable. Enable Remote and restart ChatGPT once.") }
         channel = connection

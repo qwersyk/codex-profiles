@@ -1,21 +1,25 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+// Select the property wrapper explicitly. Some Command Line Tools SDKs expose
+// the newer State macro without shipping the SwiftUI macro plugin.
+typealias ViewState<Value> = SwiftUI.State<Value>
+
 struct ContentView: View {
     @ObservedObject var model: AppModel
     @AppStorage("remote_view") private var remoteView = false
 
     @AppStorage("hide_emails") private var hideEmails = false
-    @State private var searchText = ""
+    @ViewState private var searchText = ""
     @AppStorage("show_search") private var showSearch = false
-    @State private var sessionRow: ProfileRow?
+    @ViewState private var sessionRow: ProfileRow?
     @FocusState private var searchFocused: Bool
     @AppStorage("sort_order") private var sortOrderRaw = SortOrder.recent.rawValue
-    @State private var prompt: NamePrompt?
-    @State private var draftName = ""
-    @State private var draftAvatarSymbol = AvatarOption.person.rawValue
-    @State private var draftAvatarColorToken = AvatarTintOption.blue.rawValue
-    @State private var isDropTargeted = false
+    @ViewState private var prompt: NamePrompt?
+    @ViewState private var draftName = ""
+    @ViewState private var draftAvatarSymbol = AvatarOption.person.rawValue
+    @ViewState private var draftAvatarColorToken = AvatarTintOption.blue.rawValue
+    @ViewState private var isDropTargeted = false
     @FocusState private var nameFocused: Bool
 
     var body: some View {
@@ -61,20 +65,6 @@ struct ContentView: View {
                 .help("Add account with browser sign-in (⇧⌘N)")
                 .disabled(model.isWorking)
                 Button {
-                    Task { await addCurrentProfile() }
-                } label: {
-                    Label("Save Current Profile", systemImage: "tray.and.arrow.down")
-                }
-                .disabled(model.isWorking || !model.currentProfile.isAvailable)
-                .help("Save current profile (⌘S)")
-                Button {
-                    Task { await model.importProfileFromPanel() }
-                } label: {
-                    Label("Import Profiles", systemImage: "square.and.arrow.down")
-                }
-                .help("Import profiles or backup (⌘I)")
-                .disabled(model.isWorking)
-                Button {
                     Task { await model.logoutCodex() }
                 } label: {
                     Label("Sign Out Locally", systemImage: "rectangle.portrait.and.arrow.right")
@@ -87,8 +77,7 @@ struct ContentView: View {
             if !remoteView && (model.isWorking || !model.loadingUsage.isEmpty) {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.mini).frame(width: 12, height: 12)
-                    Text(model.switchingProfileID != nil ? "Switching profile · restarting ChatGPT…" : model.isWorking ? "Working…" : "Updating limits…")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(model.progressText).lineLimit(1).font(.caption).foregroundStyle(.secondary)
                     Spacer()
                 }
                 .padding(.horizontal, 16).padding(.vertical, 8)
@@ -133,17 +122,7 @@ struct ContentView: View {
             )
         ) {
             if let login = model.browserLogin {
-                BrowserLoginView(
-                    state: login,
-                    openAction: {
-                        if let url = login.authorizationURL {
-                            NSWorkspace.shared.open(url)
-                        }
-                    },
-                    cancelAction: {
-                        model.cancelBrowserLogin()
-                    }
-                )
+                BrowserLoginView(state: login, cancelAction: model.cancelBrowserLogin)
             }
         }
         .alert(
@@ -180,6 +159,7 @@ struct ContentView: View {
                         loadAction: {
                             Task { await model.loadProfile(row) }
                         },
+                        restartAction: { Task { await model.loadProfile(row, forceRestart: true) } },
                         deleteAction: {
                             guard let id = row.profileID else { return }
                             Task { await model.deleteProfile(id: id) }
@@ -199,8 +179,11 @@ struct ContentView: View {
                     )
                 }
 
-                if rows.isEmpty {
-                    Text(searchText.isEmpty ? "No saved profiles" : "No matching profiles")
+                if rows.isEmpty && !searchText.isEmpty {
+                    Text("No matching profiles").font(.headline).padding(.top, 40)
+                    Button("Show all profiles") { searchText = "" }
+                } else if rows.isEmpty {
+                    Text("No saved profiles")
                         .font(.headline)
                     Text("Sign in to add an account, or import a profile backup.")
                         .foregroundStyle(.secondary)
@@ -218,7 +201,7 @@ struct ContentView: View {
 
     private var rows: [ProfileRow] {
         model.rows(sortedBy: selectedSortOrder.wrappedValue).filter { row in
-            searchText.isEmpty || row.title.localizedCaseInsensitiveContains(searchText) || (!hideEmails && (row.email?.localizedCaseInsensitiveContains(searchText) ?? false))
+            return searchText.isEmpty || row.displayTitle(hideEmails: hideEmails).localizedCaseInsensitiveContains(searchText) || (!hideEmails && (row.email?.localizedCaseInsensitiveContains(searchText) ?? false))
         }
     }
 
@@ -312,9 +295,10 @@ private struct ProfileRowView: View {
     let hideEmails: Bool
     let canRenew: Bool
     let isBusy: Bool
-    @State private var confirmDelete = false
+    @ViewState private var confirmDelete = false
     let renameAction: () -> Void
     let loadAction: () -> Void
+    let restartAction: () -> Void
     let deleteAction: () -> Void
     let exportAction: () -> Void
     let detailsAction: () -> Void
@@ -331,7 +315,7 @@ private struct ProfileRowView: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(hideEmails && (row.title.contains("@") || row.title == row.email) ? "Profile" : row.title)
+                    Text(row.displayTitle(hideEmails: hideEmails))
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
 
@@ -346,14 +330,15 @@ private struct ProfileRowView: View {
                             .help("Plan from saved account information")
                     }
                     ResetBadge(count: row.usage?.availableResets)
-                    if let warning = row.renewalWarning {
+                    if let warning = row.warning {
                         Button(action: detailsAction) {
                             Image(systemName: "exclamationmark.circle")
                                 .foregroundStyle(.orange)
                         }
                         .buttonStyle(.plain)
                         .help(warning)
-                        .accessibilityLabel("Session renewal needs attention")
+                        .accessibilityLabel(warning)
+                        .accessibilityHint("Show session and limits")
                     }
                 }
 
@@ -370,6 +355,15 @@ private struct ProfileRowView: View {
                     }
                 }
 
+                if let summary = row.limitsSummary {
+                    Button(action: detailsAction) {
+                        Text(summary)
+                            .font(.caption).monospacedDigit().lineLimit(1)
+                            .foregroundStyle(row.usage?.ordinaryUsageAllowed == false ? Color.orange : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(row.usageError ?? "View session, limits and reset times")
+                }
                 HStack(spacing: 10) {
                     if let number = row.shortcutNumber {
                         Text("⌘\(number)").font(.system(size: 10, design: .monospaced))
@@ -396,12 +390,13 @@ private struct ProfileRowView: View {
                         .init(title: "Edit Profile", symbol: "pencil", enabled: !isBusy, action: renameAction),
                         .init(title: "Export Profile", symbol: "square.and.arrow.up", enabled: !isBusy, action: exportAction),
                         .init(title: "Session & Limits…", symbol: "info.circle", action: detailsAction),
+                        .init(title: "Switch with Restart", symbol: "arrow.triangle.2.circlepath", enabled: !isBusy, action: restartAction),
                         .init(title: "Renew Session", symbol: "arrow.clockwise", enabled: canRenew && !isBusy, action: renewAction),
                         .init(title: "Sign In Again…", symbol: "person.crop.circle.badge.plus", enabled: !isBusy, action: signInAction),
                         .init(title: "Delete Profile…", symbol: "trash", enabled: !isBusy, action: { confirmDelete = true })
                     ])
                     .frame(width: 28, height: 28)
-                    QuotaSwitch(row: row, isBusy: isBusy, action: loadAction)
+                    QuotaSwitch(row: row, isBusy: isBusy, action: row.isCurrent ? detailsAction : loadAction)
                 }
             }
         }
@@ -522,7 +517,8 @@ struct QuotaSwitch: View {
 
     private var windows: [UsageWindow] { row.usage?.indicatorWindows ?? [] }
     private var hint: String {
-        var text = row.isSwitching ? "Switching profile…" : row.isCurrent ? "Current profile" : !restartOnProfileSwitch ? "Switch without restart" : "Switch to this profile (restarts ChatGPT)"
+        var text = row.switchHint(alwaysRestart: restartOnProfileSwitch)
+        if let error = row.usageError { text += "\n" + error }
         for window in windows {
             text += "\n\(window.durationLabel): \(Int(window.remainingPercent))% remaining"
             if let countdown = window.resetCountdown(at: Date()) { text += " · " + countdown }
@@ -539,7 +535,7 @@ struct QuotaSwitch: View {
     }
 
     var body: some View {
-        Button { if !row.isCurrent { action() } } label: {
+        Button(action: action) {
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 QuotaBadge(windows: windows, date: context.date,
                            isStale: row.usage?.isStale == true,
@@ -647,50 +643,6 @@ private struct NamePromptView: View {
     }
 }
 
-private struct BrowserLoginView: View {
-    let state: BrowserLoginState
-    let openAction: () -> Void
-    let cancelAction: () -> Void
-
-    var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "globe")
-                .font(.system(size: 22, weight: .medium))
-                .foregroundStyle(.secondary)
-
-            Text(state.message)
-                .font(.system(size: 13, weight: .medium))
-
-            if let url = state.authorizationURL {
-                Text(url.absoluteString)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .lineLimit(3)
-            } else {
-                ProgressView()
-                    .controlSize(.small)
-            }
-
-            HStack(spacing: 8) {
-                Spacer()
-
-                Button("Cancel", action: cancelAction)
-                .keyboardShortcut(.cancelAction)
-
-                if state.authorizationURL != nil {
-                    Button(action: openAction) {
-                        Image(systemName: "arrow.up.forward.app")
-                            .frame(width: 28, height: 28)
-                    }
-                }
-            }
-        }
-        .padding(18)
-        .frame(width: 320)
-    }
-}
-
 private enum CompactDateFormatter {
     static let shared: DateFormatter = {
         let formatter = DateFormatter()
@@ -759,7 +711,7 @@ private struct SessionDetailsView: View {
     let row: ProfileRow
     let close: () -> Void
     let signIn: () -> Void
-    @State private var showTechnical = false
+    @ViewState private var showTechnical = false
 
     private var overview: SessionOverview { model.sessionOverview(for: row) }
     private var usageError: String? { row.profileID.flatMap { model.usageErrors[$0] } }
@@ -835,6 +787,10 @@ private struct SessionDetailsView: View {
                 .disabled(model.isWorking || overview.requiresSignIn || row.profileID.map({ model.loadingUsage.contains($0) }) == true)
             }
             if let usage = overview.usage {
+                if let restriction = usage.restriction {
+                    Label(restriction, systemImage: "exclamationmark.circle")
+                        .font(.caption).foregroundStyle(.orange)
+                }
                 if usage.windows.isEmpty {
                     Text("No usage windows were returned for this account.").font(.caption).foregroundStyle(.secondary)
                 }

@@ -44,6 +44,22 @@ struct UsageSnapshot: Codable, Equatable {
     let windows: [UsageWindow]
 
     var availableResets: Int? = nil
+    var ordinaryUsageAllowed: Bool? = nil
+
+    var restriction: String? {
+        guard ordinaryUsageAllowed == false else { return nil }
+        let exhausted = indicatorWindows.filter { $0.remainingPercent == 0 }
+        guard !exhausted.isEmpty else { return "Included usage was unavailable at the last check." }
+        return exhausted.map { window in
+            let reset = window.resetsAt.map { " Reset: " + $0.formatted(date: .abbreviated, time: .shortened) } ?? ""
+            return window.durationLabel + " limit reached." + reset
+        }.joined(separator: "\n")
+    }
+
+    var summary: String? {
+        let values = indicatorWindows.map { "\($0.durationLabel) · \(Int($0.remainingPercent))% left" }
+        return values.isEmpty ? nil : values.joined(separator: "   ")
+    }
 
     var indicatorWindows: [UsageWindow] {
         let key = windows.first(where: { $0.id.hasPrefix("codex:") })?.id.components(separatedBy: ":").first
@@ -57,9 +73,11 @@ struct UsageSnapshot: Codable, Equatable {
     }
 
     static func parse(_ result: [String: Any], now: Date = Date()) -> UsageSnapshot {
-        var buckets = result["rateLimitsByLimitId"] as? [String: [String: Any]] ?? [:]
-        if buckets.isEmpty, let legacy = result["rateLimits"] as? [String: Any] {
-            buckets[legacy["limitId"] as? String ?? "codex"] = legacy
+        let raw = result["rateLimitsByLimitId"] as? [String: Any] ?? [:]
+        var buckets = raw.compactMapValues { $0 as? [String: Any] }
+        if let legacy = result["rateLimits"] as? [String: Any] {
+            let key = legacy["limitId"] as? String ?? "codex"
+            if buckets[key] == nil { buckets[key] = legacy }
         }
         var windows: [UsageWindow] = []
         for key in buckets.keys.sorted() {
@@ -76,7 +94,8 @@ struct UsageSnapshot: Codable, Equatable {
             }
         }
         let resets = (result["rateLimitResetCredits"] as? [String: Any])?["availableCount"] as? Int
-        return UsageSnapshot(fetchedAt: now, windows: windows, availableResets: resets.flatMap { $0 >= 0 ? $0 : nil })
+        return UsageSnapshot(fetchedAt: now, windows: windows, availableResets: resets.flatMap { $0 >= 0 ? $0 : nil },
+                             ordinaryUsageAllowed: result["ordinaryUsageAllowed"] as? Bool)
     }
 }
 

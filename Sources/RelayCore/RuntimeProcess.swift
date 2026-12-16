@@ -12,7 +12,7 @@ public enum RuntimeProcess {
         let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         probe.waitUntilExit()
         let listen = "--listen unix://" + paths.socket.path
-        let cliPaths = paths.cliCandidates
+        let cliPaths = paths.codex.runtimePaths
         return text.split(separator: "\n").compactMap { line in
             let fields = line.split(maxSplits: 2, whereSeparator: { $0.isWhitespace })
             guard fields.count == 3,
@@ -69,7 +69,7 @@ public enum RuntimeProcess {
         let command = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         probe.waitUntilExit()
         let fields = command.trimmingCharacters(in: .whitespacesAndNewlines).split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
-        let cliPaths = paths.cliCandidates
+        let cliPaths = paths.codex.runtimePaths
         return fields.count == 2 && fields[0] == String(getuid())
             && cliPaths.contains(where: { fields[1].hasPrefix($0 + " ") })
             && fields[1].contains(" app-server ")

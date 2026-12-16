@@ -68,7 +68,7 @@ import Darwin
 
     private static func runtimeSwitch() async throws {
         let paths = RelayPaths(root: URL(fileURLWithPath: "/tmp/r-switch-" + UUID().uuidString.prefix(8)))
-        guard FileManager.default.isExecutableFile(atPath: paths.cli) else {
+        guard let cli = paths.codex.executable else {
             print("SKIP: runtime switch requires installed ChatGPT"); return
         }
         try paths.prepare()
@@ -80,7 +80,7 @@ import Darwin
             try? FileManager.default.removeItem(at: paths.root)
         }
         func launch() async throws -> Int32 {
-            let process = Process(); process.executableURL = URL(fileURLWithPath: paths.cli)
+            let process = Process(); process.executableURL = cli
             process.arguments = ["app-server", "--listen", "unix://" + paths.socket.path]
             var env = ProcessInfo.processInfo.environment; env["CODEX_HOME"] = home.path
             env.removeValue(forKey: "CODEX_CLI_PATH")
@@ -93,7 +93,7 @@ import Darwin
                 try await Task.sleep(nanoseconds: 50_000_000)
             }
             let channel = ProcessChannel(); defer { channel.close() }
-            try channel.start(executable: paths.cli, arguments: ["app-server", "proxy", "--sock", paths.socket.path])
+            try channel.connect(socket: paths.socket)
             _ = try await channel.initialize(name: "remote_switch_test")
             let result = try await channel.call("thread/list", .object(["limit": .number(1)]))
             XCTAssertEqual(result["data"].array != nil, true)

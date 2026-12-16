@@ -18,6 +18,14 @@ struct SavedProfile: Codable, Identifiable, Equatable {
     var renewalRequiresSignIn: Bool?
     var usage: UsageSnapshot?
 
+    // 2.0 recorded CLI lookup failures as failed renewals. Once the executable
+    // returns, retry due sessions without waiting a day for a call that never ran.
+    var lastRenewalForScheduling: Date? {
+        if renewalFailed == true, renewalRequiresSignIn != true,
+           renewalStatus == "Session renewal could not finish. Check that ChatGPT is installed and try again." { return nil }
+        return lastRenewalAttemptAt
+    }
+
     var displayName: String {
         if let customName = customName?.trimmingCharacters(in: .whitespacesAndNewlines), !customName.isEmpty {
             return customName
@@ -50,6 +58,34 @@ struct ProfileRow: Identifiable, Equatable {
     var usage: UsageSnapshot? = nil
     var isSwitching = false
     var shortcutNumber: Int? = nil
+    var liveSwitchAvailable = false
+    var usageError: String?
+    var requiresSignIn = false
+
+    func displayTitle(hideEmails: Bool) -> String {
+        guard hideEmails && (title.contains("@") || title == email) else { return title }
+        if isUnsavedCurrent { return "Current profile" }
+        return "Profile " + (shortcutNumber.map(String.init) ?? String(id.prefix(4)))
+    }
+
+    var warning: String? {
+        if requiresSignIn { return "Sign in again to reconnect this profile." }
+        if let message = renewalWarning ?? usageError { return message }
+        return usage?.restriction
+    }
+
+    var needsAttention: Bool { warning != nil }
+
+    var limitsSummary: String? {
+        guard !requiresSignIn, let usage, let summary = usage.summary else { return nil }
+        return summary + (usage.isStale || usageError != nil ? " · cached" : "")
+    }
+
+    func switchHint(alwaysRestart: Bool) -> String {
+        if isSwitching { return "Switching profile…" }
+        if isCurrent { return "Current profile · View session and limits" }
+        return !alwaysRestart && liveSwitchAvailable ? "Switch without restart" : "Switch profile and restart ChatGPT if open"
+    }
 }
 
 enum SortOrder: String, CaseIterable, Identifiable {
@@ -112,8 +148,18 @@ enum AvatarTintOption: String, CaseIterable, Identifiable {
 }
 
 struct BrowserLoginState: Equatable {
-    var message: String
     var authorizationURL: URL?
+
+    @MainActor
+    func copyLink(to pasteboard: NSPasteboard = .general) -> Bool {
+        guard let authorizationURL else { return false }
+        let item = NSPasteboardItem()
+        guard item.setString(authorizationURL.absoluteString, forType: .string) else { return false }
+        // Ask clipboard history managers to treat this short-lived OAuth link as private.
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([item])
+    }
 }
 
 @MainActor
@@ -128,13 +174,14 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var loadingUsage: Set<UUID> = []
     private var usageAttempts: [UUID: Date] = [:]
+    private var rejectedAccess: Set<UUID> = []
     private var usageQueue: [UUID] = []
     private var usageWorker: Task<Void, Never>?
     private var remoteAccountActionInProgress = false
 
     func refreshUsage(all: Bool = false, force: Bool = false) {
         guard !isWorking else { return }
-        let current = store.currentSavedProfileID()
+        let current = cachedCurrentID
         let candidates = profiles.sorted { ($0.id == current ? 0 : 1) < ($1.id == current ? 0 : 1) }
         for profile in candidates where all || profile.id == current {
             guard profile.renewalRequiresSignIn != true else { continue }
@@ -152,7 +199,7 @@ final class AppModel: ObservableObject {
 
     private func enqueueUsage(_ id: UUID) {
         guard !loadingUsage.contains(id), !usageQueue.contains(id) else { return }
-        if id == store.currentSavedProfileID() { usageQueue.insert(id, at: 0) }
+        if id == cachedCurrentID { usageQueue.insert(id, at: 0) }
         else { usageQueue.append(id) }
         guard usageWorker == nil else { return }
         usageWorker = Task {
@@ -195,6 +242,14 @@ final class AppModel: ObservableObject {
     private var loginController: CodexLoginController?
     @Published private(set) var switchingProfileID: UUID?
     private var maintenanceTask: Task<Void, Never>?
+    @Published private(set) var switchingLive = false
+
+    var progressText: String {
+        if switchingProfileID != nil { return switchingLive ? "Switching profile…" : "Switching profile · restarting ChatGPT if open…" }
+        if isRenewingSession { return "Renewing session…" }
+        if isWorking { return "Working…" }
+        return "Updating limits…"
+    }
 
     func startMaintenance() {
         guard maintenanceTask == nil else { return }
@@ -301,12 +356,9 @@ final class AppModel: ObservableObject {
     private func remoteAccountChoices() -> [RemoteAccountChoice] {
         rows(sortedBy: .created).enumerated().compactMap { index, row in
             guard let id = row.profileID else { return nil }
-            let limits = row.usage?.indicatorWindows.map { window in
-                "\(window.durationLabel): \(Int(window.remainingPercent.rounded()))% left"
-            }.joined(separator: " · ")
-            let detail = [row.plan, limits, row.renewalWarning]
+            let detail = [row.plan, row.limitsSummary, row.warning]
                 .compactMap { $0 }.joined(separator: " · ")
-            let title = row.title.isEmpty ? "Profile \(index + 1)" : row.title
+            let title = row.title.isEmpty ? "Profile \(index + 1)" : row.displayTitle(hideEmails: UserDefaults.standard.bool(forKey: "hide_emails"))
             return RemoteAccountChoice(id: id, title: title,
                                        detail: detail.isEmpty ? nil : detail,
                                        isCurrent: row.isCurrent)
@@ -339,7 +391,9 @@ final class AppModel: ObservableObject {
 
     func sessionDetails(for row: ProfileRow) -> String {
         guard let id = row.profileID else { return "Save this profile to view its session details." }
-        return store.sessionDetails(id: id) + "\n\n" + store.renewalSchedule(id: id,
+        let cli = remote.paths.codex
+        let runtime = cli.executable == nil ? CodexCLI.missingMessage : "Codex CLI " + (cli.version ?? "detected")
+        return runtime + "\n\n" + store.sessionDetails(id: id) + "\n\n" + store.renewalSchedule(id: id,
             enabled: RenewalPreferences.isEnabled(), leadDays: RenewalPreferences.leadDays())
     }
 
@@ -354,7 +408,7 @@ final class AppModel: ObservableObject {
         let metadata = store.sessionMetadata(id: id)
         return SessionOverview(plan: metadata?.plan, expiresAt: metadata?.expiresAt,
             nextAttempt: RenewalPreferences.isEnabled() && canRenew(row)
-                ? metadata?.scheduledRenewal(lastAttempt: profile?.lastRenewalAttemptAt, leadDays: RenewalPreferences.leadDays()) : nil,
+                ? metadata?.scheduledRenewal(lastAttempt: profile?.lastRenewalForScheduling, leadDays: RenewalPreferences.leadDays()) : nil,
             requiresSignIn: profile?.renewalRequiresSignIn == true,
             renewalFailed: profile?.renewalFailed == true,
             lastAttempt: profile?.lastRenewalAttemptAt, usage: profile?.usage)
@@ -366,16 +420,32 @@ final class AppModel: ObservableObject {
         loadingUsage.insert(id)
         usageAttempts[id] = Date()
         defer { loadingUsage.remove(id) }
-        usageErrors[id] = nil
+        rejectedAccess.remove(id)
+        var requestedAuth: Data?
         do {
             let auth = try store.usageAuth(id: id)
+            requestedAuth = auth
             let snapshot = try await SessionRenewal.limits(executable: codexCLIURL(), auth: auth)
             // A new login or renewal may finish while the read-only request is in flight.
             // Discard its old reading instead of attaching it to new credentials.
-            guard !isWorking, let latest = try? store.usageAuth(id: id), latest == auth else { return }
+            while isWorking { try await Task.sleep(nanoseconds: 200_000_000) }
+            guard let latest = try? store.usageAuth(id: id), latest == auth else {
+                usageAttempts[id] = nil
+                return
+            }
             try store.saveUsage(id: id, snapshot: snapshot)
+            usageErrors[id] = nil
+        } catch StoreError.codexCLIMissing {
+            usageErrors[id] = CodexCLI.missingMessage
         } catch {
-            if let failure = error as? SessionRenewalError, failure == .accessExpired || failure == .signInRequired || failure == .unavailable {
+            if let requestedAuth {
+                guard let latest = try? store.savedAuth(id: id), latest == requestedAuth else {
+                    usageAttempts[id] = nil
+                    return
+                }
+            }
+            if error as? SessionRenewalError == .accessRejected { rejectedAccess.insert(id) }
+            if let failure = error as? SessionRenewalError, failure != .failed, failure != .timeout {
                 usageErrors[id] = failure.localizedDescription
             } else {
                 usageErrors[id] = "Could not load limits. Check your connection or try again later."
@@ -388,6 +458,7 @@ final class AppModel: ObservableObject {
         guard !isWorking else { return }
         isWorking = true
         isRenewingSession = true
+        rejectedAccess.remove(id)
         defer { isWorking = false; isRenewingSession = false }
         do {
             let executable = try codexCLIURL()
@@ -396,10 +467,14 @@ final class AppModel: ObservableObject {
             try store.recordRenewal(id: id, status: "Renewal started.")
             try await SessionRenewal.renew(executable: executable, home: home)
             try store.completeRenewal(id: id, previous: before)
+            usageErrors[id] = nil
+            enqueueUsage(id)
+        } catch StoreError.codexCLIMissing {
+            if !automatically { errorMessage = CodexCLI.missingMessage }
         } catch {
             // Do not restore old credentials: a request can rotate tokens before failing.
             let message = (error as? SessionRenewalError)?.localizedDescription
-                ?? "Session renewal could not finish. Check that ChatGPT is installed and try again."
+                ?? "Could not renew this saved session. Check the CLI and profile files, then try again."
             try? store.recordRenewal(id: id, status: message, failed: true,
                                     requiresSignIn: error as? SessionRenewalError == .signInRequired)
             if !automatically { errorMessage = message }
@@ -408,15 +483,16 @@ final class AppModel: ObservableObject {
     }
 
     func renewInactiveSessionIfNeeded() async {
-        guard !isWorking, RenewalPreferences.isEnabled(),
-              let id = store.nextRenewalID(leadDays: RenewalPreferences.leadDays()) else { return }
+        guard !isWorking, RenewalPreferences.isEnabled(), remote.paths.codex.executable != nil,
+              let id = store.nextRenewalID(leadDays: RenewalPreferences.leadDays(), rejectedAccess: rejectedAccess) else { return }
         await renewSession(id: id, automatically: true)
     }
 
     func rows(sortedBy sortOrder: SortOrder) -> [ProfileRow] {
         let currentID = cachedCurrentID
-        let shortcutIDs = sortedProfiles(by: sortOrder).prefix(10).map(\.id)
-        let savedRows = sortedProfiles(by: sortOrder).map { profile in
+        let ordered = sortedProfiles(by: sortOrder)
+        let shortcutIDs = ordered.prefix(10).map(\.id)
+        let savedRows = ordered.map { profile in
             return ProfileRow(
                 id: profile.id.uuidString,
                 profileID: profile.id,
@@ -429,11 +505,13 @@ final class AppModel: ObservableObject {
                 isCurrent: currentID == profile.id,
                 isUnsavedCurrent: false,
                 plan: cachedPlans[profile.id],
-                renewalWarning: profile.renewalRequiresSignIn == true ? "Sign in again to reconnect this profile."
-                    : (profile.renewalFailed == true ? profile.renewalStatus : nil),
+                renewalWarning: profile.renewalFailed == true ? profile.renewalStatus : nil,
                 usage: profile.usage,
                 isSwitching: switchingProfileID == profile.id,
-                shortcutNumber: shortcutIDs.firstIndex(of: profile.id)
+                shortcutNumber: shortcutIDs.firstIndex(of: profile.id),
+                liveSwitchAvailable: remote.desktopReady && currentID != nil,
+                usageError: usageErrors[profile.id],
+                requiresSignIn: profile.renewalRequiresSignIn == true
             )
         }
 
@@ -496,10 +574,7 @@ final class AppModel: ObservableObject {
         guard loginController == nil, !isWorking else { return }
 
         errorMessage = nil
-        browserLogin = BrowserLoginState(
-            message: "Start sign in in your browser.",
-            authorizationURL: nil
-        )
+        browserLogin = BrowserLoginState()
         isWorking = true
 
         do {
@@ -537,13 +612,17 @@ final class AppModel: ObservableObject {
         await runTask {
             try self.store.deleteProfile(id: id)
             self.remote.removeProfile(id)
+            self.usageErrors[id] = nil
+            self.usageAttempts[id] = nil
+            self.rejectedAccess.remove(id)
             self.reload()
         }
     }
 
     private func loadProfileWithoutRestart(id: UUID) async {
         switchingProfileID = id
-        defer { switchingProfileID = nil }
+        switchingLive = true
+        defer { switchingProfileID = nil; switchingLive = false }
         await runTask {
             guard self.remote.desktopReady, await self.remote.desktopIsAttached(),
                   let previousID = self.store.currentSavedProfileID() else {
@@ -590,10 +669,10 @@ final class AppModel: ObservableObject {
                 throw error
             }
 
+            self.reload()
             if shouldRelaunch {
                 try await self.launchCodex()
             }
-            self.reload()
         }
         if let outgoing { enqueueUsage(outgoing) }
         enqueueUsage(id)
@@ -619,10 +698,10 @@ final class AppModel: ObservableObject {
                 throw error
             }
 
+            self.reload()
             if shouldRelaunch {
                 try await self.launchCodex()
             }
-            self.reload()
         }
     }
 
@@ -733,9 +812,8 @@ final class AppModel: ObservableObject {
     private func handleLoginEvent(_ event: CodexLoginEvent) {
         switch event {
         case .ready(let url):
-            browserLogin?.message = "If the browser did not open, use this link."
             browserLogin?.authorizationURL = url
-        case .finished(let exitCode, let stdout, let stderr, let wasCancelled):
+        case .finished(let exitCode, let wasCancelled):
             defer {
                 loginController?.cleanup()
                 loginController = nil
@@ -748,10 +826,8 @@ final class AppModel: ObservableObject {
             }
 
             guard exitCode == 0 else {
-                let details = [stderr, stdout]
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .first { !$0.isEmpty }
-                errorMessage = StoreError.loginFailed(details?.isEmpty == false ? details : nil).localizedDescription
+                // Login output may contain a private authorization link.
+                errorMessage = "Codex sign-in failed (exit \(exitCode)). Close any other sign-in windows and try again."
                 return
             }
 
@@ -761,8 +837,12 @@ final class AppModel: ObservableObject {
             }
 
             do {
-                _ = try store.importFile(from: authURL, fallbackIndex: profiles.count + 1)
+                try store.synchronizeSavedSession()
+                let saved = try store.importAuthFile(from: authURL, fallbackIndex: profiles.count + 1)
                 reload()
+                rejectedAccess.remove(saved.id)
+                usageErrors[saved.id] = nil
+                enqueueUsage(saved.id)
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -835,16 +915,8 @@ final class AppModel: ObservableObject {
     }
 
     private func codexCLIURL() throws -> URL {
-        let app = try codexAppURL()
-        let candidates = [
-            app.appendingPathComponent("Contents/Resources/codex-cli/bin/codex"),
-            app.appendingPathComponent("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
-            app.appendingPathComponent("Contents/Resources/codex"),
-        ]
-        if let bundledCLI = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) {
-            return bundledCLI
-        }
-        throw StoreError.codexCLIMissing
+        guard let cli = remote.paths.codex.executable else { throw StoreError.codexCLIMissing }
+        return cli
     }
 
     private func openPanel(title: String) -> URL? {
@@ -908,9 +980,9 @@ private enum StoreError: LocalizedError {
         case .codexDidNotQuit:
             return "Codex did not quit. Quit it manually and try again."
         case .codexMissing:
-            return "Codex.app not found."
+            return "ChatGPT or Codex desktop app not found."
         case .codexCLIMissing:
-            return "Codex CLI not found inside Codex.app."
+            return CodexCLI.missingMessage
         case .invalidAuthFile:
             return "This is not a Codex auth JSON file."
         case .invalidArchive:
@@ -949,12 +1021,12 @@ private struct ArchivedProfile: Codable {
     let authJSONString: String
 }
 
-private enum CodexLoginEvent {
+enum CodexLoginEvent {
     case ready(URL)
-    case finished(Int32, String, String, Bool)
+    case finished(Int32, Bool)
 }
 
-private final class CodexLoginController {
+final class CodexLoginController {
     let authURL: URL
 
     private let fileManager = FileManager.default
@@ -1026,7 +1098,7 @@ private final class CodexLoginController {
         lock.lock()
         wasCancelled = true
         lock.unlock()
-        process.terminate()
+        if process.isRunning { process.terminate() }
     }
 
     func cleanup() {
@@ -1047,12 +1119,10 @@ private final class CodexLoginController {
             guard let self else { return }
             self.pollTask?.cancel()
             self.emitLoginURLIfNeeded()
-            let stdout = self.readText(from: self.stdoutURL)
-            let stderr = self.readText(from: self.stderrURL)
             self.lock.lock()
             let wasCancelled = self.wasCancelled
             self.lock.unlock()
-            self.eventHandler(.finished(process.terminationStatus, stdout, stderr, wasCancelled))
+            self.eventHandler(.finished(process.terminationStatus, wasCancelled))
         }
 
         try process.run()
@@ -1077,9 +1147,8 @@ private final class CodexLoginController {
     }
 
     private func processEnvironment() -> [String: String] {
-        var environment = ProcessInfo.processInfo.environment
+        var environment = SessionRenewal.isolatedEnvironment(home: tempHomeURL.appendingPathComponent(".codex"))
         environment["HOME"] = tempHomeURL.path
-        environment["CODEX_HOME"] = tempHomeURL.appendingPathComponent(".codex").path
         return environment
     }
 
@@ -1088,7 +1157,7 @@ private final class CodexLoginController {
     }
 
     private func extractFirstURL(from text: String) -> URL? {
-        let pattern = #"https://auth\.openai\.com/\S+"#
+        let pattern = #"https://auth\.openai\.com/[^\s\x00-\x1F<>"]+"#
         guard let range = text.range(of: pattern, options: .regularExpression) else {
             return nil
         }
@@ -1172,7 +1241,7 @@ final class ProfileStore {
         let snapshotID = existingIndex.map { profiles[$0].id } ?? UUID()
         let snapshotRoot = snapshotsURL.appendingPathComponent(snapshotID.uuidString, isDirectory: true)
         let snapshotAuthURL = self.snapshotAuthURL(for: snapshotID)
-        let previousSnapshot = try? Data(contentsOf: snapshotAuthURL)
+        let previousSnapshot = try? savedAuth(id: snapshotID)
 
         do {
             let latest = previousSnapshot.map { newerCredentials(currentData, than: $0) } ?? currentData
@@ -1432,18 +1501,22 @@ final class ProfileStore {
         catch { return (error as? SessionRenewalError)?.localizedDescription ?? "Automatic renewal is unavailable with the current credential storage settings." }
         guard enabled else { return "Automatic renewal is off. You can still renew this session manually." }
         guard let profile = (try? loadProfiles())?.first(where: { $0.id == id }),
-              let date = sessionMetadata(id: id)?.scheduledRenewal(lastAttempt: profile.lastRenewalAttemptAt, leadDays: leadDays) else {
+              let date = sessionMetadata(id: id)?.scheduledRenewal(lastAttempt: profile.lastRenewalForScheduling, leadDays: leadDays) else {
             return "Automatic renewal cannot be scheduled without a token expiry date. Manual renewal is available."
         }
         let when = date <= now ? "Due now" : date.formatted(date: .abbreviated, time: .shortened)
         return "Next automatic attempt: " + when + ". While this app is running; retries are at least one day apart."
     }
 
-    func nextRenewalID(now: Date = Date(), leadDays: Int = 1) -> UUID? {
+    func nextRenewalID(now: Date = Date(), leadDays: Int = 1, rejectedAccess: Set<UUID> = []) -> UUID? {
         guard let profiles = try? loadProfiles() else { return nil }
         return profiles.first { profile in
-            sessionMetadata(id: profile.id)?.needsRenewal(now: now, lastAttempt: profile.lastRenewalAttemptAt, leadDays: leadDays) == true
-                && (try? renewalHome(id: profile.id)) != nil
+            let last = profile.lastRenewalForScheduling
+            // A server refresh request can precede the local expiry date. Only
+            // maintenance may act on it, with the same backoff and owner checks.
+            let rejected = rejectedAccess.contains(profile.id) && now.timeIntervalSince(last ?? .distantPast) >= 86_400
+            let due = sessionMetadata(id: profile.id)?.needsRenewal(now: now, lastAttempt: last, leadDays: leadDays) == true
+            return (rejected || due) && (try? renewalHome(id: profile.id)) != nil
         }?.id
     }
 
@@ -1457,9 +1530,13 @@ final class ProfileStore {
         try save(profiles)
     }
 
+    func savedAuth(id: UUID) throws -> Data {
+        try Data(contentsOf: existingAuthURL(for: id))
+    }
+
     func usageAuth(id: UUID) throws -> Data {
         try synchronizeSavedSession()
-        return try Data(contentsOf: existingAuthURL(for: id))
+        return try savedAuth(id: id)
     }
 
     func saveUsage(id: UUID, snapshot: UsageSnapshot) throws {
@@ -1596,7 +1673,7 @@ final class ProfileStore {
     private func save(_ profiles: [SavedProfile]) throws {
         try fileManager.createDirectory(at: storageURL, withIntermediateDirectories: true, attributes: nil)
         let data = try encoder.encode(profiles)
-        try data.write(to: indexURL, options: .atomic)
+        try RelayPaths.privateWrite(data, to: indexURL)
     }
 
     private func importArchive(_ archive: ProfilesArchive) throws -> Int {
@@ -1640,7 +1717,7 @@ final class ProfileStore {
         let snapshotID = existingIndex.map { profiles[$0].id } ?? UUID()
         let snapshotRoot = snapshotsURL.appendingPathComponent(snapshotID.uuidString, isDirectory: true)
         let authDestination = snapshotAuthURL(for: snapshotID)
-        let previousSnapshot = try? Data(contentsOf: authDestination)
+        let previousSnapshot = try? savedAuth(id: snapshotID)
 
         do {
             try fileManager.createDirectory(
@@ -1722,8 +1799,7 @@ final class ProfileStore {
 
     private func writeSecret(_ data: Data, to destination: URL) throws {
         try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try data.write(to: destination, options: .atomic)
-        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+        try RelayPaths.privateWrite(data, to: destination)
     }
 
     private func authIdentity(_ data: Data) -> String? {

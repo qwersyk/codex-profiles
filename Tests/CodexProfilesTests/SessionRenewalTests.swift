@@ -65,6 +65,7 @@ enum SessionRenewalTests {
         try renewed.write(to: sessionHome.appendingPathComponent("renewed-fixture.json"))
         let executable = try script(suite, """
         [[ "$1" == app-server && "${PWD:A}" == "${CODEX_HOME:A}" && -z "$OPENAI_API_KEY" ]] || exit 2
+        [[ -d "$CODEX_SQLITE_HOME" && "$CODEX_SQLITE_HOME" != "$CODEX_HOME" ]] || exit 7
         IFS= read -r request
         [[ "$request" == *initialize* ]] || exit 3
         print -r -- '{"id":0,"result":{"userAgent":"fixture"}}'
@@ -208,7 +209,7 @@ enum SessionRenewalTests {
         print("PASS: Usage reads use isolated access-only auth without rotating saved sessions")
     }
 
-    private static func script(_ suite: ProfileStoreTests, _ body: String) throws -> URL {
+    static func script(_ suite: ProfileStoreTests, _ body: String) throws -> URL {
         let url = try suite.file(Data(("#!/bin/zsh\n" + body + "\n").utf8), name: UUID().uuidString)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
         return url

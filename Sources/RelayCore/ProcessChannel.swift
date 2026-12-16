@@ -14,14 +14,14 @@ import Foundation
     private var ended = false
     private var closeError: Error?
     public init() {}
+    public func connect(socket: URL) throws {
+        guard !ended, local == nil, process == nil else { throw RelayError.message("Connection is already open.") }
+        local = LocalWebSocket(path: socket.path, onData: { [weak self] data in
+            Task { @MainActor in var line = data; line.append(10); self?.receive(line) }
+        }, onClose: { [weak self] in Task { @MainActor in self?.finish() } }, onError: { [weak self] error in Task { @MainActor in self?.closeError = error } })
+    }
     public func start(executable: String, arguments: [String], environment: [String: String]? = nil) throws {
-        if let i = arguments.firstIndex(of: "--sock"), arguments.contains("proxy"), arguments.indices.contains(i + 1) {
-            local = LocalWebSocket(path: arguments[i + 1], onData: { [weak self] data in
-                Task { @MainActor in var line = data; line.append(10); self?.receive(line) }
-            }, onClose: { [weak self] in Task { @MainActor in self?.finish() } }, onError: { [weak self] error in Task { @MainActor in self?.closeError = error } })
-            return
-        }
-        guard process == nil else { throw RelayError.message("Connection is already open.") }
+        guard !ended, local == nil, process == nil else { throw RelayError.message("Connection is already open.") }
         let p = Process(), stdin = Pipe(), stdout = Pipe()
         p.executableURL = URL(fileURLWithPath: executable); p.arguments = arguments
         p.environment = environment; p.standardInput = stdin; p.standardOutput = stdout; p.standardError = FileHandle.nullDevice

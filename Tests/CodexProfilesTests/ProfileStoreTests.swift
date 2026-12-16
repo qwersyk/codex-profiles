@@ -130,6 +130,16 @@ final class ProfileStoreTests {
         _ = try store.restoreProfile(id: store.loadProfiles()[0].id)
         XCTAssertEqual(try Data(contentsOf: home.appendingPathComponent("auth.json")), recent)
     }
+    func testLegacySnapshotDoesNotDowngrade() throws {
+        let recent = try datedAuth("2026-09-12T12:00:00Z", token: "new")
+        let old = try datedAuth("2026-09-01T12:00:00Z", token: "old")
+        let saved = try store.importAuthFile(from: file(recent), fallbackIndex: 1)
+        let folder = root.appendingPathComponent("store")
+        try FileManager.default.moveItem(at: folder.appendingPathComponent("Snapshots"), to: folder.appendingPathComponent("Profiles"))
+        _ = try store.importFile(from: file(old), fallbackIndex: 2)
+        XCTAssertEqual(try store.savedAuth(id: saved.id), recent)
+    }
+
     func testSessionDetailsDoNotContainTokens() throws {
         let marker = "secret-marker-never-display"
         _ = try store.importFile(from: file(auth("details", token: marker)), fallbackIndex: 1)
@@ -161,6 +171,7 @@ struct TestRunner {
             ("Local sign-out respects keyring", suite.testLocalSignOutRefusesKeyring),
             ("Old import cannot downgrade tokens", suite.testOlderImportDoesNotDowngradeCredentials),
             ("Sync and save cannot downgrade tokens", suite.testBackgroundSyncAndManualSaveDoNotDowngrade),
+            ("Reimport keeps the newer legacy snapshot", suite.testLegacySnapshotDoesNotDowngrade),
             ("Session details omit secrets", suite.testSessionDetailsDoNotContainTokens),
             ("Optional local archive", suite.testUserSuppliedArchiveWhenRequested)
         ]
@@ -177,6 +188,7 @@ struct TestRunner {
             try suite.tearDownWithError()
             print("PASS: \(name)")
         }
+        try await CompatibilityTests.run()
         try await SessionRenewalTests.run()
         try await RemoteTests.run()
         try await AccountPickerTests.run()

@@ -13,8 +13,7 @@ import Foundation
         try Task.checkCancellation()
         guard current.accountID == profile.accountID else { throw RelayError.message("Select the phone account again.") }
         self.profile = current
-        let auth = try JSON(data: current.auth)
-        return (auth["tokens"]["access_token"].string!, current.accountID)
+        return (current.accessToken, current.accountID)
     }
 }
 
@@ -91,7 +90,7 @@ public struct RemoteAPIError: LocalizedError {
         let old = enrollment.flatMap { $0.accountID == c.accountID ? $0 : nil }
         let body: JSON = old.map { .object(["server_id": .string($0.serverID), "installation_id": .string(installationID)]) } ?? .object([
             "name": .string(name), "os": .string("macos"), "arch": .string("aarch64"),
-            "app_server_version": .string("0.155.0-alpha.16.4"), "installation_id": .string(installationID)
+            "app_server_version": .string(identity.paths.codex.version ?? "unknown"), "installation_id": .string(installationID)
         ])
         let result = try await post(old == nil ? "server/enroll" : "server/refresh", body, token: c.token, account: c.accountID)
         guard let server = result["server_id"].string, let env = result["environment_id"].string, let token = result["remote_control_token"].string, let expires = Self.date(result["expires_at"].string) else { throw RelayError.message("Remote protocol has changed.") }

@@ -13,7 +13,7 @@ struct RemoteView: View {
     private var mac: ProfileRow? { rows.first { $0.isCurrent } }
     private func title(_ row: ProfileRow?) -> String {
         guard let row else { return "Choose account" }
-        return hideEmails && row.title.contains("@") ? "Profile \(row.shortcutNumber.map(String.init) ?? String(row.id.prefix(4)))" : row.title
+        return row.displayTitle(hideEmails: hideEmails)
     }
     var body: some View {
         HStack(alignment: .top, spacing: 24) {

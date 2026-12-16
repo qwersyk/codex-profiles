@@ -18,7 +18,7 @@ func reachable(_ path: String) -> Bool {
     withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
     return withUnsafePointer(to: &address) { p in p.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0 } }
 }
-func ensureRuntime(_ paths: RelayPaths, args: [String]) throws {
+func ensureRuntime(_ paths: RelayPaths, cli: URL, args: [String]) throws {
     try paths.prepare()
     let lockPath = paths.root.appendingPathComponent("run/start.lock").path
     let lockFD = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
@@ -37,7 +37,7 @@ func ensureRuntime(_ paths: RelayPaths, args: [String]) throws {
         guard st.st_uid == getuid(), (st.st_mode & S_IFMT == S_IFSOCK || st.st_mode & S_IFMT == S_IFLNK) else { throw RelayError.message("Unsafe local socket path.") }
         try FileManager.default.removeItem(at: paths.socket)
     }
-    let p = Process(); p.executableURL = URL(fileURLWithPath: paths.cli)
+    let p = Process(); p.executableURL = cli
     var forwarded: [String] = []; var skip = false
     for arg in args {
         if skip { skip = false; continue }
@@ -65,22 +65,23 @@ func ensureRuntime(_ paths: RelayPaths, args: [String]) throws {
         do {
             if args.first == "diagnose" {
                 let c = ProcessChannel()
-                try c.start(executable: paths.cli, arguments: ["app-server", "proxy", "--sock", paths.socket.path])
+                try c.connect(socket: paths.socket)
                 defer { c.close() }
                 let info = try await c.initialize(name: "relay_diagnostics")
                 let list = try await c.call("thread/list", .object(["limit": .number(1)]))
                 print("Runtime: connected\nProtocol: \(info["userAgent"].string ?? "unknown")\nTask listing: \(list["data"].array != nil ? "available" : "unavailable")")
                 return
             }
+            guard let cli = paths.codex.executable else { throw RelayError.message(CodexCLI.missingMessage) }
             if args.contains("app-server"), !args.contains("proxy"), !args.contains("--help"), !args.contains("-h"), !args.contains("daemon"), !args.contains("generate-json-schema"), !args.contains("generate-ts") {
-                try ensureRuntime(paths, args: args)
+                try ensureRuntime(paths, cli: cli, args: args)
                 let connection = LocalWebSocket(path: paths.socket.path, onData: { data in
                     var line = data; line.append(10); FileHandle.standardOutput.write(line)
                 }, onClose: { exit(0) })
                 while let line = readLine(strippingNewline: true) { connection.send(Data(line.utf8)) }
                 connection.close(); return
             }
-            execCodex(paths.cli, args)
+            execCodex(cli.path, args)
         } catch { FileHandle.standardError.write(Data("Relay: \(error.localizedDescription)\n".utf8)); exit(1) }
     }
 }

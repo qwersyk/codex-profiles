@@ -15,7 +15,7 @@ import RelayCore
     @Published var pairingError: String?
     @Published var pairingBusy = false
     @Published var error: String?
-    let paths = RelayPaths()
+    let paths = RelayPaths(codex: CodexCLI(desktopURL: NSWorkspace.shared.urlForApplication(withBundleIdentifier: ProfileStore.codexBundleID)))
     private var identity: PhoneIdentity?
     private var api: RemoteAPI?
     private var gateway: Gateway?
@@ -32,10 +32,10 @@ import RelayCore
 
     var desktopReady: Bool { !changingDesktop && runtimeReady && desktopAttached }
     var needsDesktopAttention: Bool { enabled && !changingDesktop && !desktopReady }
-    var usesBridge: Bool { selectedProfileID != nil }
+    var usesBridge: Bool { enabled && selectedProfileID != nil }
     var launchEnvironment: [String: String] {
         ["CODEX_CLI_PATH": Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/relay-cli").path,
-         "CODEX_APP_SERVER_FORCE_CLI": "1", "CODEX_PROFILES_CLI": paths.cli]
+         "CODEX_APP_SERVER_FORCE_CLI": "1"]
     }
 
     func restore() {
@@ -186,7 +186,7 @@ import RelayCore
             self?.monitor = nil; self?.runtimeReady = false
         }
         do {
-            try channel.start(executable: paths.cli, arguments: ["app-server", "proxy", "--sock", paths.socket.path])
+            try channel.connect(socket: paths.socket)
             _ = try await channel.initialize(name: "profiles_remote")
             if monitor === channel { runtimeReady = true }
         } catch {

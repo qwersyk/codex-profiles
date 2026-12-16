@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import RelayCore
 
 enum RenewalPreferences {
     static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
@@ -26,13 +27,24 @@ struct SessionMetadata {
         let identity = Self.payload(tokens["id_token"] as? String)
         let rawPlan = (identity["https://api.openai.com/auth"] as? [String: Any])?["chatgpt_plan_type"] as? String
             ?? (access["https://api.openai.com/auth"] as? [String: Any])?["chatgpt_plan_type"] as? String
-        let knownPlans = ["free", "go", "plus", "pro", "team", "business", "enterprise", "edu"]
-        plan = rawPlan.flatMap { knownPlans.contains($0.lowercased()) ? $0.capitalized : nil }
+        plan = rawPlan.flatMap(Self.planName)
         expiresAt = (access["exp"] as? Double).map(Date.init(timeIntervalSince1970:))
         refreshToken = (tokens["refresh_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let apiKey = (json["OPENAI_API_KEY"] as? String) ?? ""
         let mode = json["auth_mode"] as? String
         isManaged = apiKey.isEmpty && (mode == nil || mode == "chatgpt") && refreshToken != nil
+    }
+
+    static func planName(_ value: String) -> String? {
+        switch value.lowercased() {
+        case "free", "go", "plus", "pro", "team", "business", "enterprise", "edu", "sci": return value.capitalized
+        case "prolite", "pro_lite": return "Pro Lite"
+        case "promax", "pro_max": return "Pro Max"
+        case "edu_plus", "edu_pro", "sci_plus": return value.replacingOccurrences(of: "_", with: " ").capitalized
+        case "self_serve_business_prolite", "self_serve_business_usage_based": return "Business"
+        case "ent26", "enterprise_cbp_automation", "enterprise_cbp_usage_based": return "Enterprise"
+        default: return nil
+        }
     }
 
     func scheduledRenewal(lastAttempt: Date?, leadDays: Int = 1) -> Date? {
@@ -63,11 +75,13 @@ struct SessionMetadata {
 
 enum SessionRenewalError: LocalizedError {
     case unavailable, active, shared, failed, timeout, unchanged, signInRequired, accessExpired
+    case limitsUnavailable, wrongAccount, workspaceDeactivated, accessRejected
 
     static func classify(_ object: Any) -> SessionRenewalError {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.fragmentsAllowed])) ?? Data()
         let message = String(decoding: data, as: UTF8.self).lowercased()
-        let permanent = ["refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated",
+        if message.contains("workspace") && message.contains("deactivated") { return .workspaceDeactivated }
+        let permanent = ["refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated", "refresh_token_revoked",
                          "refresh token has expired", "refresh token was already used", "refresh token was revoked"]
         return permanent.contains(where: message.contains) ? .signInRequired : .failed
     }
@@ -75,6 +89,10 @@ enum SessionRenewalError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .signInRequired: return "This session can no longer be renewed. Sign in again; automatic retries are paused."
+        case .workspaceDeactivated: return "This workspace has been deactivated. Contact its administrator or sign in to a different workspace."
+        case .accessRejected: return "Codex requested fresh credentials. Renew this session or sign in again."
+        case .limitsUnavailable: return "Codex returned no usable limits. Try refreshing again later."
+        case .wrongAccount: return "Codex returned limits for another workspace. Sign in again to check this profile."
         case .accessExpired: return "Renew this session before checking limits. If renewal fails, sign in again."
         case .unavailable: return "This profile has no managed refresh token. Sign in again to save a renewable session."
         case .active: return "ChatGPT manages renewal for the active account. Switch to another account before renewing this saved session."
@@ -89,6 +107,16 @@ enum SessionRenewalError: LocalizedError {
 /// Uses Codex's managed OAuth implementation. No prompts, model calls, or logout requests.
 @MainActor
 enum SessionRenewal {
+    nonisolated static func isolatedEnvironment(home: URL, base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        var environment = base
+        environment["CODEX_HOME"] = home.path
+        environment["CODEX_SQLITE_HOME"] = home.path
+        for key in ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_APP_SERVER_WS_URL", "CODEX_CLI_PATH"] {
+            environment.removeValue(forKey: key)
+        }
+        return environment
+    }
+
     static func renew(executable: URL, home: URL, timeout: TimeInterval = 30) async throws {
         let result = try await request(executable: executable, home: home, timeout: timeout,
                                        requests: [("account/read", ["refreshToken": true])], verifyRenewal: true)
@@ -100,11 +128,10 @@ enum SessionRenewal {
     /// External access-token mode prevents a usage check from rotating shared refresh tokens.
     static func limits(executable: URL, auth: Data) async throws -> UsageSnapshot {
         let metadata = SessionMetadata(data: auth)
+        guard let profile = try? AccountProfile(data: auth) else { throw SessionRenewalError.unavailable }
         guard let expiry = metadata.expiresAt, expiry > Date() else { throw SessionRenewalError.accessExpired }
-        let json = (try? JSONSerialization.jsonObject(with: auth)) as? [String: Any]
-        guard let tokens = json?["tokens"] as? [String: Any],
-              let access = tokens["access_token"] as? String, !access.isEmpty,
-              let account = tokens["account_id"] as? String, !account.isEmpty else { throw SessionRenewalError.unavailable }
+        let account = profile.accountID
+        let access = profile.accessToken
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: home) }
@@ -112,7 +139,14 @@ enum SessionRenewal {
             ("account/login/start", ["type": "chatgptAuthTokens", "accessToken": access, "chatgptAccountId": account]),
             ("account/rateLimits/read", [:])
         ], experimental: true)
-        return UsageSnapshot.parse(result)
+        if let reported = result["accountId"] as? String, reported != account {
+            throw SessionRenewalError.wrongAccount
+        }
+        let snapshot = UsageSnapshot.parse(result)
+        guard !snapshot.windows.isEmpty || snapshot.availableResets != nil || snapshot.ordinaryUsageAllowed != nil else {
+            throw SessionRenewalError.limitsUnavailable
+        }
+        return snapshot
     }
 
     private static func request(executable: URL, home: URL, timeout: TimeInterval = 30,
@@ -120,56 +154,69 @@ enum SessionRenewal {
                                 verifyRenewal: Bool = false) async throws -> [String: Any] {
         var queued = requests
         let previousAuth = verifyRenewal ? try? Data(contentsOf: home.appendingPathComponent("auth.json")) : nil
-        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        let outputURL = temporary.appendingPathComponent("response.jsonl")
-        FileManager.default.createFile(atPath: outputURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        let writer = try FileHandle(forWritingTo: outputURL)
-        let reader = try FileHandle(forReadingFrom: outputURL)
-        defer { try? writer.close(); try? reader.close() }
-        let input = Pipe()
+        // A compatibility reply can include a token. Keep RPC data in memory
+        // and use nonblocking reads so cancellation and the deadline still work.
+        let input = Pipe(), output = Pipe()
+        let reader = output.fileHandleForReading
+        defer { try? reader.close() }
+        let flags = fcntl(reader.fileDescriptor, F_GETFL)
+        guard flags >= 0, fcntl(reader.fileDescriptor, F_SETFL, flags | O_NONBLOCK) != -1 else {
+            throw SessionRenewalError.failed
+        }
         let process = Process()
         process.executableURL = executable
         process.arguments = ["app-server", "-c", "cli_auth_credentials_store=\"file\"", "--listen", "stdio://"]
-        var environment = ProcessInfo.processInfo.environment
-        environment["CODEX_HOME"] = home.path
-        // A provider key inherited from the shell must not override this saved account.
-        environment.removeValue(forKey: "OPENAI_API_KEY")
-        environment.removeValue(forKey: "CODEX_API_KEY")
-        environment.removeValue(forKey: "CODEX_ACCESS_TOKEN")
+        // Keep Codex's scratch databases out of saved profile directories.
+        let scratch = verifyRenewal ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) : nil
+        if let scratch {
+            try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        }
+        defer { if let scratch { try? FileManager.default.removeItem(at: scratch) } }
+        var environment = isolatedEnvironment(home: home)
+        if let scratch { environment["CODEX_SQLITE_HOME"] = scratch.path }
         process.environment = environment
         process.currentDirectoryURL = home
         process.standardInput = input
-        process.standardOutput = writer
+        process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         try process.run()
         let outcome: Result<[String: Any], Error>
         do {
-            try send(["id": 0, "method": "initialize", "params": ["clientInfo": ["name": "codex_profiles", "title": "Codex Profiles", "version": "2.0"], "capabilities": ["experimentalApi": experimental]]], to: input)
+            let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1"
+            try send(["id": 0, "method": "initialize", "params": [
+                "clientInfo": ["name": "codex_profiles", "title": "Codex Profiles", "version": version],
+                "capabilities": ["experimentalApi": experimental]
+            ]], to: input)
+            var chunk = [UInt8](repeating: 0, count: 65_536)
             var pending = Data()
             var totalBytes = 0
             var initialized = false
             var finished = false
-            var observedExit = false
             var requestIndex = 0
             var response: [String: Any] = [:]
             let deadline = ProcessInfo.processInfo.systemUptime + timeout
             while !finished {
                 try Task.checkCancellation()
                 guard ProcessInfo.processInfo.systemUptime < deadline else { throw SessionRenewalError.timeout }
-                let chunk = try reader.read(upToCount: 65_536) ?? Data()
-                totalBytes += chunk.count
+                let count = Darwin.read(reader.fileDescriptor, &chunk, chunk.count)
+                if count < 0 && errno == EINTR { continue }
+                if count < 0 && errno == EAGAIN {
+                    try await Task.sleep(nanoseconds: 50_000_000)
+                    continue
+                }
+                guard count > 0 else { throw SessionRenewalError.failed }
+                totalBytes += count
                 guard totalBytes <= 1_048_576 else { throw SessionRenewalError.failed }
-                pending.append(chunk)
-                while let end = pending.firstIndex(of: 10) {
+                pending.append(contentsOf: chunk.prefix(count))
+                while !finished, let end = pending.firstIndex(of: 10) {
                     let line = Data(pending[..<end])
                     pending.removeSubrange(...end)
                     guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
                     if object["method"] as? String == "account/chatgptAuthTokens/refresh" {
-                        throw SessionRenewalError.accessExpired
+                        throw SessionRenewalError.accessRejected
                     }
-                    guard let id = object["id"] as? Int else { continue }
+                    guard object["method"] == nil, let id = object["id"] as? Int,
+                          id == (initialized ? requestIndex + 1 : 0) else { continue }
                     if let error = object["error"] { throw SessionRenewalError.classify(error) }
                     if id == 0 && !initialized {
                         guard object["result"] != nil else { throw SessionRenewalError.failed }
@@ -178,6 +225,9 @@ enum SessionRenewal {
                         initialized = true
                     } else if id == requestIndex + 1 && initialized {
                         guard let result = object["result"] as? [String: Any] else { throw SessionRenewalError.failed }
+                        if queued[requestIndex].0 == "account/login/start", result["type"] as? String != "chatgptAuthTokens" {
+                            throw SessionRenewalError.failed
+                        }
                         if queued[requestIndex].0 == "getAuthStatus" {
                             // account/read can swallow refresh errors. The compatibility endpoint
                             // suppresses authToken for a confirmed permanent refresh failure.
@@ -199,12 +249,6 @@ enum SessionRenewal {
                             try send(["id": requestIndex + 1, "method": queued[requestIndex].0, "params": queued[requestIndex].1], to: input)
                         }
                     }
-                }
-                if !finished {
-                    // Drain the final response even when the process exits between reads.
-                    guard process.isRunning || !observedExit else { throw SessionRenewalError.failed }
-                    observedExit = !process.isRunning
-                    try await Task.sleep(nanoseconds: 100_000_000)
                 }
             }
             outcome = .success(response)

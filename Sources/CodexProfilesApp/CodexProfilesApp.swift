@@ -14,7 +14,7 @@ struct CodexProfilesApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     private func shortcutTitle(_ row: ProfileRow) -> String {
-        let name = hideEmails && row.title.contains("@") ? "Profile " + (row.shortcutNumber.map(String.init) ?? String(row.id.prefix(4))) : row.title
+        let name = row.displayTitle(hideEmails: hideEmails)
         return (row.isCurrent ? "✓ " : "") + name
     }
 
@@ -85,7 +85,8 @@ struct CodexProfilesApp: App {
                     .keyboardShortcut("r", modifiers: [.command, .shift])
                     .disabled(model.isWorking)
                 Divider()
-                Toggle("Restart ChatGPT When Switching", isOn: $restartOnProfileSwitch)
+                Toggle("Always Restart ChatGPT When Switching", isOn: $restartOnProfileSwitch)
+                    .help("Switching without restart is available when Remote is attached and the current profile is saved.")
                 Menu("Switch with Restart") {
                     ForEach(model.rows(sortedBy: SortOrder(rawValue: sortOrderRaw) ?? .recent).filter { $0.profileID != nil }) { row in
                         Button(shortcutTitle(row)) { Task { await model.loadProfile(row, forceRestart: true) } }
@@ -122,7 +123,7 @@ private struct ProfileMenuBarView: View {
     @AppStorage("sort_order") private var sortOrderRaw = SortOrder.recent.rawValue
     @AppStorage("hide_emails") private var hideEmails = false
     @Environment(\.openWindow) private var openWindow
-    @State private var hoveredProfileID: String?
+    @ViewState private var hoveredProfileID: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -141,14 +142,19 @@ private struct ProfileMenuBarView: View {
                         Button { Task { await model.loadProfile(row) } } label: {
                             HStack(spacing: 10) {
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(hideEmails && row.title.contains("@") ? "Profile " + String((model.rows(sortedBy: SortOrder(rawValue: sortOrderRaw) ?? .recent).firstIndex(where: { $0.id == row.id }) ?? 0) + 1) : row.title)
+                                    Text(row.displayTitle(hideEmails: hideEmails))
                                         .font(.subheadline.weight(.medium)).lineLimit(1)
-                                    if let usage = row.usage, !usage.indicatorWindows.isEmpty {
-                                        Text(usage.indicatorWindows.map { "\($0.durationLabel) · \(Int($0.remainingPercent))% left" }.joined(separator: "   ") + (usage.isStale ? " · cached" : ""))
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    } else { Text("Limits unavailable").font(.caption).foregroundStyle(.secondary) }
+                                    if let summary = row.limitsSummary {
+                                        Text(summary)
+                                            .font(.caption).lineLimit(1).minimumScaleFactor(0.85)
+                                            .foregroundStyle(row.usage?.ordinaryUsageAllowed == false ? Color.orange : Color.secondary)
+                                    }
                                 }
                                 Spacer()
+                                if let warning = row.warning {
+                                    Image(systemName: "exclamationmark.circle")
+                                        .foregroundStyle(.orange).accessibilityLabel(warning)
+                                }
                                 ResetBadge(count: row.usage?.availableResets)
                                 if let number = row.shortcutNumber {
                                     Text("⌘\(number)").font(.caption2).foregroundStyle(.tertiary)
@@ -165,14 +171,15 @@ private struct ProfileMenuBarView: View {
                             if hovering { hoveredProfileID = row.id }
                             else if hoveredProfileID == row.id { hoveredProfileID = nil }
                         }
-                        .help(row.isCurrent ? "Current profile" : !restartOnProfileSwitch ? "Switch without restart" : "Switch and restart ChatGPT")
+                        .help([row.isCurrent ? "Current profile" : row.switchHint(alwaysRestart: restartOnProfileSwitch),
+                               row.warning].compactMap { $0 }.joined(separator: "\n"))
                     }
                 }
             }
             // A menu-bar popover proposes an unconstrained height. A ScrollView's
             // intrinsic height is zero, so provide a concrete viewport for its rows.
             .frame(height: min(300, CGFloat(model.profiles.count) * 48))
-            if model.switchingProfileID != nil { Text(!restartOnProfileSwitch ? "Switching account…" : "Switching · restarting ChatGPT…").font(.caption).foregroundStyle(.secondary) }
+            if model.switchingProfileID != nil { Text(model.progressText).font(.caption).foregroundStyle(.secondary) }
             if let error = model.errorMessage { Text(error).font(.caption).foregroundStyle(.red).lineLimit(3) }
             Divider()
             HStack {
