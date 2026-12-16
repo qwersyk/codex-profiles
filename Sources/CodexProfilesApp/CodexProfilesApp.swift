@@ -3,6 +3,8 @@ import SwiftUI
 @main
 struct CodexProfilesApp: App {
     @StateObject private var model = AppModel()
+    @StateObject private var updates = UpdateChecker()
+    @AppStorage("check_updates") private var checkUpdates = true
     @Environment(\.openWindow) private var openWindow
     @AppStorage(RestartOnSwitch.key) private var restartOnProfileSwitch = RestartOnSwitch.defaultValue
     @AppStorage("show_menu_bar") private var showMenuBar = false
@@ -24,7 +26,11 @@ struct CodexProfilesApp: App {
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     Task {
                         try? await Task.sleep(nanoseconds: 200_000_000)
-                        if !model.isWorking { model.reload(); model.refreshUsage(all: true) }
+                        if !model.isWorking && !model.smartSwitchPresented {
+                            model.reload()
+                            model.refreshUsage(all: true)
+                            await updates.check(manual: false)
+                        }
                     }
                 }
                 .task {
@@ -34,11 +40,17 @@ struct CodexProfilesApp: App {
                         Task { await model.importFiles(urls) }
                     }
                     model.startMaintenance()
+                    updates.start()
                 }
         }
         .defaultSize(width: 560, height: 430)
         .windowResizability(.contentMinSize)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { Task { await updates.check(manual: true) } }
+                    .disabled(updates.checking)
+                Toggle("Automatically Check for Updates", isOn: $checkUpdates)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("Save Current Profile") {
                     NotificationCenter.default.post(name: .saveCurrentProfile, object: nil)
@@ -57,6 +69,17 @@ struct CodexProfilesApp: App {
                 }
             }
             CommandMenu("Profiles") {
+                Button("Smart Switch") {
+                    openWindow(id: "profiles")
+                    Task { await model.quickSwitch() }
+                }
+                .keyboardShortcut("k", modifiers: [.command, .shift])
+                .disabled(model.isWorking || model.smartSwitchPresented)
+                Button("Switch & Reopen Chat…") {
+                    openWindow(id: "profiles")
+                    model.smartSwitchPresented = true
+                }
+                .disabled(model.isWorking || model.smartSwitchPresented)
                 Button("Sign In New Profile") { Task { await model.startBrowserLoginProfile() } }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
                     .disabled(model.isWorking)

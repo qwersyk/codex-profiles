@@ -52,6 +52,11 @@ struct ContentView: View {
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTargeted, perform: handleDrop(providers:))
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                Button { Task { await model.quickSwitch() } } label: {
+                    Label("Smart Switch", systemImage: "wand.and.stars")
+                }
+                .help("Smart Switch (⇧⌘K) · Switch immediately to the best available profile")
+                .disabled(model.isWorking)
                 Button { remoteView.toggle() } label: {
                     Label(remoteView ? "Profiles" : "Remote", systemImage: remoteView ? "person.crop.rectangle.stack" : "link")
                 }
@@ -88,6 +93,9 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .saveCurrentProfile)) { _ in
             guard !model.isWorking, prompt == nil else { return }
             Task { await addCurrentProfile() }
+        }
+        .sheet(isPresented: $model.smartSwitchPresented) {
+            SmartSwitchView(model: model)
         }
         .sheet(item: $sessionRow) { row in
             SessionDetailsView(model: model, row: row, close: { sessionRow = nil }, signIn: {

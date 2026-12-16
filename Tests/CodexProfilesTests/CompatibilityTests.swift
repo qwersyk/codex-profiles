@@ -15,6 +15,7 @@ enum CompatibilityTests {
         try copySignInLink()
         try presentation()
         restartPreference()
+        try SmartSwitchTests.run(in: suite.root)
         try await limits(suite)
     }
 

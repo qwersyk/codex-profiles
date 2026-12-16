@@ -126,7 +126,7 @@ enum SessionRenewal {
     }
 
     /// External access-token mode prevents a usage check from rotating shared refresh tokens.
-    static func limits(executable: URL, auth: Data) async throws -> UsageSnapshot {
+    static func limits(executable: URL, auth: Data, timeout: TimeInterval = 30) async throws -> UsageSnapshot {
         let metadata = SessionMetadata(data: auth)
         guard let profile = try? AccountProfile(data: auth) else { throw SessionRenewalError.unavailable }
         guard let expiry = metadata.expiresAt, expiry > Date() else { throw SessionRenewalError.accessExpired }
@@ -135,7 +135,7 @@ enum SessionRenewal {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: home) }
-        let result = try await request(executable: executable, home: home, requests: [
+        let result = try await request(executable: executable, home: home, timeout: timeout, requests: [
             ("account/login/start", ["type": "chatgptAuthTokens", "accessToken": access, "chatgptAccountId": account]),
             ("account/rateLimits/read", [:])
         ], experimental: true)
@@ -182,7 +182,7 @@ enum SessionRenewal {
         try process.run()
         let outcome: Result<[String: Any], Error>
         do {
-            let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.1"
+            let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2"
             try send(["id": 0, "method": "initialize", "params": [
                 "clientInfo": ["name": "codex_profiles", "title": "Codex Profiles", "version": version],
                 "capabilities": ["experimentalApi": experimental]

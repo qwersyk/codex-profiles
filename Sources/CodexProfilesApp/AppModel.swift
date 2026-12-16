@@ -198,12 +198,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var profiles: [SavedProfile] = []
     @Published private(set) var currentProfile = CurrentProfileInfo()
     @Published var isWorking = false
+    @Published var smartSwitchPresented = false
     @Published private(set) var isRenewingSession = false
     @Published var errorMessage: String?
     @Published var browserLogin: BrowserLoginState?
     @Published private(set) var usageErrors: [UUID: UsageReadError] = [:]
 
     @Published private(set) var loadingUsage: Set<UUID> = []
+    private var checkedLimits: [UUID: CheckedLimits] = [:]
     private var usageAttempts: [UUID: Date] = [:]
     private var rejectedAccess: Set<UUID> = []
     private var usageQueue: [UUID] = []
@@ -211,8 +213,13 @@ final class AppModel: ObservableObject {
     private var remoteAccountActionInProgress = false
 
     func refreshUsage(all: Bool = false, force: Bool = false) {
-        guard !isWorking else { return }
+        guard !isWorking, !smartSwitchPresented else { return }
         let current = cachedCurrentID
+        // Keep one alternative ready without polling every profile more often.
+        if all, !force, let id = switchOrder.first?.profileID,
+           Date().timeIntervalSince(usageAttempts[id] ?? .distantPast) >= 240 {
+            enqueueUsage(id)
+        }
         let candidates = profiles.sorted { ($0.id == current ? 0 : 1) < ($1.id == current ? 0 : 1) }
         for profile in candidates where all || profile.id == current {
             guard profile.renewalRequiresSignIn != true else { continue }
@@ -261,6 +268,7 @@ final class AppModel: ObservableObject {
 
     private func refreshPresentationCache() {
         cachedCurrentID = store.currentSavedProfileID()
+        if let cachedCurrentID { checkedLimits[cachedCurrentID] = nil }
         cachedRenewableIDs = store.renewableProfileIDs(in: profiles)
         cachedPlans = Dictionary(uniqueKeysWithValues: profiles.compactMap { profile in
             store.sessionMetadata(id: profile.id)?.plan.map { (profile.id, $0) }
@@ -343,7 +351,7 @@ final class AppModel: ObservableObject {
         remote.accountChoices = { [weak self] in self?.remoteAccountChoices() ?? [] }
         remote.refreshAccountLimits = { [weak self] in
             guard let self else { return "The Mac app is unavailable." }
-            guard !self.isWorking, !self.remoteAccountActionInProgress else {
+            guard !self.isWorking, !self.smartSwitchPresented, !self.remoteAccountActionInProgress else {
                 return "Codex Profiles is busy. Try again shortly."
             }
             self.remoteAccountActionInProgress = true
@@ -369,7 +377,7 @@ final class AppModel: ObservableObject {
         }
         remote.selectDesktopAccount = { [weak self] id in
             guard let self else { return "The Mac app is unavailable." }
-            guard !self.isWorking, !self.remoteAccountActionInProgress else {
+            guard !self.isWorking, !self.smartSwitchPresented, !self.remoteAccountActionInProgress else {
                 return "Codex Profiles is busy. Try again shortly."
             }
             guard let row = self.rows(sortedBy: .created).first(where: { $0.profileID == id }) else {
@@ -464,25 +472,38 @@ final class AppModel: ObservableObject {
                 usageAttempts[id] = nil
                 return
             }
-            try store.saveUsage(id: id, snapshot: snapshot)
-            usageErrors[id] = nil
+            try saveCheckedUsage(id: id, auth: auth, snapshot: snapshot)
         } catch StoreError.codexCLIMissing {
             usageErrors[id] = .limits(CodexCLI.missingMessage)
         } catch {
+            if Task.isCancelled { return }
             if let requestedAuth {
                 guard let latest = try? store.savedAuth(id: id), latest == requestedAuth else {
                     usageAttempts[id] = nil
                     return
                 }
             }
-            if error as? SessionRenewalError == .accessRejected { rejectedAccess.insert(id) }
-            if let failure = error as? SessionRenewalError, failure != .failed, failure != .timeout {
-                usageErrors[id] = .classify(failure)
-            } else {
-                usageErrors[id] = .limits("Could not load limits. Check your connection or try again later.")
-            }
+            recordUsageError(error, id: id)
         }
-        if let updated = try? store.loadProfiles() { profiles = updated }
+    }
+
+    private func saveCheckedUsage(id: UUID, auth: Data, snapshot: UsageSnapshot) throws {
+        try store.saveUsage(id: id, snapshot: snapshot)
+        profiles = try store.loadProfiles()
+        usageErrors[id] = nil
+        // The on-disk ISO dates have second precision. Compare the persisted snapshot.
+        if id != cachedCurrentID, let saved = profiles.first(where: { $0.id == id })?.usage {
+            checkedLimits[id] = CheckedLimits(saved, auth: auth)
+        }
+    }
+
+    private func recordUsageError(_ error: Error, id: UUID) {
+        if let failure = error as? SessionRenewalError, failure != .failed, failure != .timeout {
+            if failure == .accessRejected { rejectedAccess.insert(id) }
+            usageErrors[id] = .classify(failure)
+        } else {
+            usageErrors[id] = .limits("Could not load limits. Check your connection or try again later.")
+        }
     }
 
     func renewSession(id: UUID, automatically: Bool = false) async {
@@ -514,7 +535,7 @@ final class AppModel: ObservableObject {
     }
 
     func renewInactiveSessionIfNeeded() async {
-        guard !isWorking, RenewalPreferences.isEnabled(), remote.paths.codex.executable != nil,
+        guard !isWorking, !smartSwitchPresented, RenewalPreferences.isEnabled(), remote.paths.codex.executable != nil,
               let id = store.nextRenewalID(leadDays: RenewalPreferences.leadDays(), rejectedAccess: rejectedAccess) else { return }
         await renewSession(id: id, automatically: true)
     }
@@ -650,6 +671,125 @@ final class AppModel: ObservableObject {
         }
     }
 
+    var smartCandidates: [ProfileRow] {
+        let now = Date()
+        return rows(sortedBy: .created).filter { row in
+            guard let id = row.profileID, row.switchScore(at: now) != nil,
+                  let expiry = store.sessionMetadata(id: id)?.expiresAt else { return false }
+            return expiry.timeIntervalSince(now) > 60
+        }
+    }
+
+    var recommendedProfile: ProfileRow? {
+        ProfileRow.bestAlternative(in: smartCandidates, preferredPlan: cachedCurrentID.flatMap { cachedPlans[$0] })
+    }
+
+    func prepareSmartSwitch(force: Bool) async {
+        reload()
+        let alternatives = rows(sortedBy: .created).filter { !$0.isCurrent && !$0.requiresSignIn }
+        // Keep renewal serialized, using the same ownership checks and backoff as maintenance.
+        for row in alternatives where RenewalPreferences.isEnabled() {
+            guard !Task.isCancelled, !isWorking else { return }
+            guard let id = row.profileID, canRenew(row),
+                  let profile = profiles.first(where: { $0.id == id }),
+                  let metadata = store.sessionMetadata(id: id),
+                  let expiry = metadata.expiresAt, expiry.timeIntervalSinceNow < 600,
+                  metadata.needsRenewal(now: Date(), lastAttempt: profile.lastRenewalForScheduling) else { continue }
+            // Closing the sheet must not interrupt a token rotation in progress.
+            await Task { await self.renewSession(id: id, automatically: true) }.value
+        }
+        let candidates = alternatives.filter { row in
+            guard let id = row.profileID, let expiry = store.sessionMetadata(id: id)?.expiresAt,
+                  expiry.timeIntervalSinceNow > 60 else { return false }
+            return force || row.usageError != nil || row.usage?.isStale != false ||
+                Date().timeIntervalSince(row.usage?.fetchedAt ?? .distantPast) > 300
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for (index, row) in candidates.enumerated() {
+                if index >= 3 { await group.next() }
+                guard !Task.isCancelled else { break }
+                group.addTask { await self.readSmartLimits(row) }
+            }
+        }
+    }
+
+    private func readSmartLimits(_ row: ProfileRow) async {
+        guard let id = row.profileID, !Task.isCancelled else { return }
+        if loadingUsage.contains(id) {
+            while loadingUsage.contains(id) {
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            }
+        } else {
+            usageQueue.removeAll { $0 == id }
+            await loadUsage(for: row)
+        }
+    }
+
+    func recentChats() async -> [LocalCodexChat] {
+        let home = store.codexHomeURL
+        return await Task.detached(priority: .userInitiated) { LocalCodexChat.recent(in: home) }.value
+    }
+
+    private var switchOrder: [ProfileRow] {
+        let ranked = ProfileRow.rankedAlternatives(in: rows(sortedBy: .created),
+            preferredPlan: cachedCurrentID.flatMap { cachedPlans[$0] }, includeUnverified: true)
+        return ranked.filter { row in
+            guard let id = row.profileID, let expiry = store.sessionMetadata(id: id)?.expiresAt else { return false }
+            return expiry.timeIntervalSinceNow > 60
+        }
+    }
+
+    func quickSwitch() async {
+        guard !smartSwitchPresented, !remoteAccountActionInProgress else { return }
+        await confirmSmartSwitch(to: nil, chat: nil)
+    }
+
+    func confirmSmartSwitch(to id: UUID?, chat: LocalCodexChat?) async {
+        guard !isWorking else { return }
+        var selected: ProfileRow?
+        await runTask {
+            self.reload()
+            guard self.errorMessage == nil else { return }
+            let current = self.cachedCurrentID
+            let deadline = ProcessInfo.processInfo.systemUptime + 8
+            for row in self.switchOrder {
+                guard let target = row.profileID, id == nil || id == target else { continue }
+                let auth = try self.store.savedAuth(id: target)
+                if id == nil, self.checkedLimits[target]?.matches(row, auth: auth) == true {
+                    selected = row
+                    break
+                }
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { break }
+                self.usageQueue.removeAll { $0 == target }
+                let usage: UsageSnapshot
+                do {
+                    usage = try await SessionRenewal.limits(executable: self.codexCLIURL(), auth: auth,
+                        timeout: id == nil ? min(4, remaining) : 30)
+                } catch StoreError.codexCLIMissing {
+                    throw StoreError.codexCLIMissing
+                } catch {
+                    self.recordUsageError(error, id: target)
+                    if id != nil { throw RelayError.message(self.usageErrors[target]?.message ?? "Could not check this profile.") }
+                    continue
+                }
+                guard self.store.currentSavedProfileID() == current, try self.store.savedAuth(id: target) == auth else {
+                    throw RelayError.message("The session changed during the check. Try Smart Switch again.")
+                }
+                try self.saveCheckedUsage(id: target, auth: auth, snapshot: usage)
+                if let verified = self.smartCandidates.first(where: { $0.profileID == target }) {
+                    selected = verified
+                    break
+                }
+            }
+            guard selected != nil else {
+                throw RelayError.message("No other profile has confirmed limits available. Refresh limits and try again.")
+            }
+            if chat != nil { _ = try self.codexAppURL() }
+        }
+        if let selected, errorMessage == nil { await loadProfile(selected, reopen: chat, keepCurrentChat: id == nil) }
+    }
+
     private func loadProfileWithoutRestart(id: UUID) async {
         switchingProfileID = id
         switchingLive = true
@@ -671,11 +811,12 @@ final class AppModel: ObservableObject {
         enqueueUsage(id)
     }
 
-    func loadProfile(_ row: ProfileRow, forceRestart: Bool = false) async {
+    func loadProfile(_ row: ProfileRow, forceRestart: Bool = false, reopen: LocalCodexChat? = nil, keepCurrentChat: Bool = true) async {
         guard let id = row.profileID, (!row.isCurrent || forceRestart), !isWorking else { return }
         if !forceRestart, !RestartOnSwitch.enabled(),
            remote.desktopReady, store.currentSavedProfileID() != nil {
             await loadProfileWithoutRestart(id: id)
+            if let reopen, errorMessage == nil { await runTask { try await self.launchCodex(reopening: reopen) } }
             return
         }
         switchingProfileID = id
@@ -683,11 +824,12 @@ final class AppModel: ObservableObject {
         let outgoing = store.currentSavedProfileID()
         await runTask {
             try self.store.validateRestore(id: id)
+            let chat = reopen ?? (keepCurrentChat ? LocalCodexChat.current(in: self.store.codexHomeURL) : nil)
             let shouldRelaunch = try await self.quitCodexIfRunning()
             self.liveSwitch.close()
             do { try await self.remote.prepareForDesktopChange() }
             catch {
-                if shouldRelaunch { try? await self.launchCodex() }
+                if shouldRelaunch { try? await self.launchCodex(reopening: chat) }
                 throw error
             }
             defer { self.remote.finishDesktopChange() }
@@ -695,14 +837,14 @@ final class AppModel: ObservableObject {
                 _ = try self.store.restoreProfile(id: id)
             } catch {
                 if shouldRelaunch {
-                    try? await self.launchCodex()
+                    try? await self.launchCodex(reopening: chat)
                 }
                 throw error
             }
 
             self.reload()
-            if shouldRelaunch {
-                try await self.launchCodex()
+            if shouldRelaunch || reopen != nil {
+                try await self.launchCodex(reopening: chat)
             }
         }
         if let outgoing { enqueueUsage(outgoing) }
@@ -884,22 +1026,29 @@ final class AppModel: ObservableObject {
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: ProfileStore.codexBundleID)
         guard !running.isEmpty else { return false }
 
-        for app in running {
-            _ = app.terminate()
+        // Capture desktop-owned CLI processes before macOS reparents them on exit.
+        let helpers = running.flatMap { app in
+            DesktopCLI.children(of: app.processIdentifier, bundle: app.bundleURL)
+        }
+        for app in running where !app.isTerminated {
+            guard app.terminate() || app.isTerminated else { throw StoreError.codexDidNotQuit }
         }
 
-        for _ in 0..<40 {
-            if NSRunningApplication.runningApplications(withBundleIdentifier: ProfileStore.codexBundleID).isEmpty {
-                try await Task.sleep(nanoseconds: 500_000_000)
-                return true
-            }
-            try await Task.sleep(nanoseconds: 250_000_000)
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(10)
+        var interval = Duration.milliseconds(10)
+        while running.contains(where: { !$0.isTerminated }) || helpers.contains(where: \.isRunning) {
+            guard clock.now < deadline else { throw StoreError.codexDidNotQuit }
+            try await Task.sleep(for: interval)
+            interval = min(interval * 2, .milliseconds(100))
         }
-
-        throw StoreError.codexDidNotQuit
+        guard NSRunningApplication.runningApplications(withBundleIdentifier: ProfileStore.codexBundleID).isEmpty else {
+            throw StoreError.codexDidNotQuit
+        }
+        return true
     }
 
-    private func launchCodex() async throws {
+    private func launchCodex(reopening chat: LocalCodexChat? = nil) async throws {
         let workspace = NSWorkspace.shared
         let appURL = try codexAppURL()
 
@@ -914,6 +1063,18 @@ final class AppModel: ObservableObject {
             environment["CODEX_PROFILES_CLI"] = try codexCLIURL().path
             if let home = ProcessInfo.processInfo.environment["CODEX_HOME"] { environment["CODEX_HOME"] = home }
             configuration.environment = environment
+        }
+        // Deliver the link as the launch request, so the destination account's
+        // saved route does not race a second, separate open request.
+        if let chat, Bundle(url: appURL)?.bundleIdentifier == ProfileStore.codexBundleID,
+           !LocalCodexChat.localChats(in: store.codexHomeURL, matching: chat.id).isEmpty {
+            do {
+                _ = try await workspace.open([chat.link], withApplicationAt: appURL, configuration: configuration)
+                return
+            } catch {
+                try await workspace.openApplication(at: appURL, configuration: configuration)
+                throw RelayError.message("ChatGPT opened, but the selected local chat could not be restored.")
+            }
         }
         try await workspace.openApplication(at: appURL, configuration: configuration)
     }
@@ -988,6 +1149,36 @@ final class AppModel: ObservableObject {
     }
 }
 
+private struct DesktopCLI {
+    let pid: pid_t
+    let path: String
+
+    var isRunning: Bool { Self.executable(pid) == path }
+
+    private static func executable(_ pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return String(cString: buffer)
+    }
+
+    static func children(of pid: pid_t, bundle: URL?) -> [Self] {
+        guard pid > 0, let bundle else { return [] }
+        let contents = bundle.path + "/Contents/"
+        var children = [pid_t](repeating: 0, count: 256)
+        let count = proc_listchildpids(pid, &children, Int32(children.count * MemoryLayout<pid_t>.stride))
+        var result: [Self] = []
+        for child in children.prefix(max(0, Int(count))) where child > 0 {
+            guard let path = executable(child), path.hasPrefix(contents) else { continue }
+            if path.hasSuffix("/codex") {
+                result.append(Self(pid: child, path: path))
+            } else if path.hasPrefix(contents + "Frameworks/") {
+                result += Self.children(of: child, bundle: bundle)
+            }
+        }
+        return result
+    }
+}
+
 private enum StoreError: LocalizedError {
     case missingSource(String)
     case missingProfile
@@ -1009,7 +1200,7 @@ private enum StoreError: LocalizedError {
         case .noProfilesToExport:
             return "No profiles to export."
         case .codexDidNotQuit:
-            return "Codex did not quit. Quit it manually and try again."
+            return "ChatGPT or its Codex helper is still running. Your profile hasn’t changed."
         case .codexMissing:
             return "ChatGPT or Codex desktop app not found."
         case .codexCLIMissing:
@@ -1217,11 +1408,8 @@ final class ProfileStore {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { decoder in
             let value = try decoder.singleValueContainer().decode(String.self)
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = formatter.date(from: value) { return date }
-            formatter.formatOptions = [.withInternetDateTime]
-            if let date = formatter.date(from: value) { return date }
+            if let date = try? Date(value, strategy: .iso8601) { return date }
+            if let date = try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) { return date }
             throw DecodingError.dataCorruptedError(in: try decoder.singleValueContainer(), debugDescription: "Invalid ISO 8601 date")
         }
         return decoder
@@ -1672,7 +1860,7 @@ final class ProfileStore {
         storageURL.appendingPathComponent("profiles.json")
     }
 
-    private var codexHomeURL: URL {
+    var codexHomeURL: URL {
         overrideCodexHomeURL ?? ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) } ?? homeURL.appendingPathComponent(".codex", isDirectory: true)
     }
 
