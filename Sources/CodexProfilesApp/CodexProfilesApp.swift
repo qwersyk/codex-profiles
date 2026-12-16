@@ -4,7 +4,7 @@ import SwiftUI
 struct CodexProfilesApp: App {
     @StateObject private var model = AppModel()
     @Environment(\.openWindow) private var openWindow
-    @AppStorage("restart_on_profile_switch") private var restartOnProfileSwitch = false
+    @AppStorage(RestartOnSwitch.key) private var restartOnProfileSwitch = RestartOnSwitch.defaultValue
     @AppStorage("show_menu_bar") private var showMenuBar = false
     @AppStorage("hide_emails") private var hideEmails = false
     @AppStorage("show_search") private var showSearch = false
@@ -118,7 +118,7 @@ struct CodexProfilesApp: App {
 }
 
 private struct ProfileMenuBarView: View {
-    @AppStorage("restart_on_profile_switch") private var restartOnProfileSwitch = false
+    @AppStorage(RestartOnSwitch.key) private var restartOnProfileSwitch = RestartOnSwitch.defaultValue
     @ObservedObject var model: AppModel
     @AppStorage("sort_order") private var sortOrderRaw = SortOrder.recent.rawValue
     @AppStorage("hide_emails") private var hideEmails = false

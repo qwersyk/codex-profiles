@@ -42,6 +42,36 @@ struct CurrentProfileInfo: Equatable {
     var isAvailable = false
 }
 
+enum RestartOnSwitch {
+    static let key = "restart_on_profile_switch"
+    static let defaultValue = true
+
+    static func enabled(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: key) as? Bool ?? defaultValue
+    }
+}
+
+enum UsageReadError: Equatable {
+    case limits(String)
+    case session(SessionRenewalError)
+
+    var message: String {
+        switch self {
+        case .limits(let text): return text
+        case .session(let error): return error.localizedDescription
+        }
+    }
+
+    static func classify(_ error: SessionRenewalError) -> Self {
+        switch error {
+        case .accessExpired, .accessRejected, .workspaceDeactivated, .wrongAccount, .signInRequired, .unavailable:
+            return .session(error)
+        default:
+            return .limits(error.localizedDescription)
+        }
+    }
+}
+
 struct ProfileRow: Identifiable, Equatable {
     let id: String
     let profileID: UUID?
@@ -59,7 +89,7 @@ struct ProfileRow: Identifiable, Equatable {
     var isSwitching = false
     var shortcutNumber: Int? = nil
     var liveSwitchAvailable = false
-    var usageError: String?
+    var usageError: UsageReadError?
     var requiresSignIn = false
 
     func displayTitle(hideEmails: Bool) -> String {
@@ -70,8 +100,9 @@ struct ProfileRow: Identifiable, Equatable {
 
     var warning: String? {
         if requiresSignIn { return "Sign in again to reconnect this profile." }
-        if let message = renewalWarning ?? usageError { return message }
-        return usage?.restriction
+        if let renewalWarning { return renewalWarning }
+        if case .session(let error) = usageError { return error.localizedDescription }
+        return nil
     }
 
     var needsAttention: Bool { warning != nil }
@@ -170,7 +201,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var isRenewingSession = false
     @Published var errorMessage: String?
     @Published var browserLogin: BrowserLoginState?
-    @Published private(set) var usageErrors: [UUID: String] = [:]
+    @Published private(set) var usageErrors: [UUID: UsageReadError] = [:]
 
     @Published private(set) var loadingUsage: Set<UUID> = []
     private var usageAttempts: [UUID: Date] = [:]
@@ -436,7 +467,7 @@ final class AppModel: ObservableObject {
             try store.saveUsage(id: id, snapshot: snapshot)
             usageErrors[id] = nil
         } catch StoreError.codexCLIMissing {
-            usageErrors[id] = CodexCLI.missingMessage
+            usageErrors[id] = .limits(CodexCLI.missingMessage)
         } catch {
             if let requestedAuth {
                 guard let latest = try? store.savedAuth(id: id), latest == requestedAuth else {
@@ -446,9 +477,9 @@ final class AppModel: ObservableObject {
             }
             if error as? SessionRenewalError == .accessRejected { rejectedAccess.insert(id) }
             if let failure = error as? SessionRenewalError, failure != .failed, failure != .timeout {
-                usageErrors[id] = failure.localizedDescription
+                usageErrors[id] = .classify(failure)
             } else {
-                usageErrors[id] = "Could not load limits. Check your connection or try again later."
+                usageErrors[id] = .limits("Could not load limits. Check your connection or try again later.")
             }
         }
         if let updated = try? store.loadProfiles() { profiles = updated }
@@ -642,7 +673,7 @@ final class AppModel: ObservableObject {
 
     func loadProfile(_ row: ProfileRow, forceRestart: Bool = false) async {
         guard let id = row.profileID, (!row.isCurrent || forceRestart), !isWorking else { return }
-        if !forceRestart, !UserDefaults.standard.bool(forKey: "restart_on_profile_switch"),
+        if !forceRestart, !RestartOnSwitch.enabled(),
            remote.desktopReady, store.currentSavedProfileID() != nil {
             await loadProfileWithoutRestart(id: id)
             return

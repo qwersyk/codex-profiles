@@ -355,15 +355,6 @@ private struct ProfileRowView: View {
                     }
                 }
 
-                if let summary = row.limitsSummary {
-                    Button(action: detailsAction) {
-                        Text(summary)
-                            .font(.caption).monospacedDigit().lineLimit(1)
-                            .foregroundStyle(row.usage?.ordinaryUsageAllowed == false ? Color.orange : Color.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help(row.usageError ?? "View session, limits and reset times")
-                }
                 HStack(spacing: 10) {
                     if let number = row.shortcutNumber {
                         Text("⌘\(number)").font(.system(size: 10, design: .monospaced))
@@ -510,7 +501,7 @@ struct ResetBadge: View {
 }
 
 struct QuotaSwitch: View {
-    @AppStorage("restart_on_profile_switch") private var restartOnProfileSwitch = false
+    @AppStorage(RestartOnSwitch.key) private var restartOnProfileSwitch = RestartOnSwitch.defaultValue
     let row: ProfileRow
     let isBusy: Bool
     let action: () -> Void
@@ -518,7 +509,7 @@ struct QuotaSwitch: View {
     private var windows: [UsageWindow] { row.usage?.indicatorWindows ?? [] }
     private var hint: String {
         var text = row.switchHint(alwaysRestart: restartOnProfileSwitch)
-        if let error = row.usageError { text += "\n" + error }
+        if let error = row.usageError?.message { text += "\n" + error }
         for window in windows {
             text += "\n\(window.durationLabel): \(Int(window.remainingPercent))% remaining"
             if let countdown = window.resetCountdown(at: Date()) { text += " · " + countdown }
@@ -714,7 +705,7 @@ private struct SessionDetailsView: View {
     @ViewState private var showTechnical = false
 
     private var overview: SessionOverview { model.sessionOverview(for: row) }
-    private var usageError: String? { row.profileID.flatMap { model.usageErrors[$0] } }
+    private var usageError: String? { row.profileID.flatMap { model.usageErrors[$0]?.message } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -788,7 +779,7 @@ private struct SessionDetailsView: View {
             }
             if let usage = overview.usage {
                 if let restriction = usage.restriction {
-                    Label(restriction, systemImage: "exclamationmark.circle")
+                    Text(restriction)
                         .font(.caption).foregroundStyle(.orange)
                 }
                 if usage.windows.isEmpty {

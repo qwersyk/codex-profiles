@@ -182,7 +182,7 @@ enum SessionRenewal {
         try process.run()
         let outcome: Result<[String: Any], Error>
         do {
-            let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1"
+            let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.1"
             try send(["id": 0, "method": "initialize", "params": [
                 "clientInfo": ["name": "codex_profiles", "title": "Codex Profiles", "version": version],
                 "capabilities": ["experimentalApi": experimental]

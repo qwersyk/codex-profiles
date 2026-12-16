@@ -14,6 +14,7 @@ enum CompatibilityTests {
         try await browserLogin(suite)
         try copySignInLink()
         try presentation()
+        restartPreference()
         try await limits(suite)
     }
 
@@ -145,6 +146,18 @@ enum CompatibilityTests {
         print("PASS: copy the full encoded sign-in link to a private test clipboard only when ready")
     }
 
+    private static func restartPreference() {
+        let suite = "CodexProfilesTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(RestartOnSwitch.enabled(in: defaults), true)
+        defaults.set(false, forKey: RestartOnSwitch.key)
+        XCTAssertEqual(RestartOnSwitch.enabled(in: defaults), false)
+        defaults.set(true, forKey: RestartOnSwitch.key)
+        XCTAssertEqual(RestartOnSwitch.enabled(in: defaults), true)
+        print("PASS: Restart by default and honor the switch preference")
+    }
+
     private static func presentation() throws {
         XCTAssertEqual(SessionMetadata.planName("promax"), "Pro Max")
         XCTAssertEqual(SessionMetadata.planName("prolite"), "Pro Lite")
@@ -162,27 +175,36 @@ enum CompatibilityTests {
                              isCurrent: false, isUnsavedCurrent: false, usage: usage, shortcutNumber: 3)
         XCTAssertEqual(row.displayTitle(hideEmails: true), "Profile 3")
         XCTAssertEqual(row.limitsSummary, "5h · 76% left")
-        XCTAssertEqual(row.warning, "Included usage was unavailable at the last check.")
+        XCTAssertEqual(row.usage?.restriction, "Included usage was unavailable at the last check.")
+        XCTAssertEqual(row.warning, nil)
         row.usage = UsageSnapshot.parse([
             "rateLimits": ["primary": ["usedPercent": 100, "windowDurationMins": 300],
                            "secondary": ["usedPercent": 26, "windowDurationMins": 10080]],
             "ordinaryUsageAllowed": false
         ])
         XCTAssertEqual(row.limitsSummary, "5h · 0% left   7d · 74% left")
-        XCTAssertEqual(row.warning, "5h limit reached.")
+        XCTAssertEqual(row.usage?.restriction, "5h limit reached.")
+        XCTAssertEqual(row.warning, nil)
+        row.renewalWarning = "Renewal failed"
+        XCTAssertEqual(row.warning, "Renewal failed")
+        row.renewalWarning = nil
+        row.usageError = .classify(.limitsUnavailable)
+        XCTAssertEqual(row.warning, nil)
+        row.usageError = .classify(.accessExpired)
         XCTAssertEqual(row.needsAttention, true)
+        row.usageError = nil
         row.usage = usage
         XCTAssertEqual(row.switchHint(alwaysRestart: false).contains("restart ChatGPT"), true)
         row.liveSwitchAvailable = true
         XCTAssertEqual(row.switchHint(alwaysRestart: false), "Switch without restart")
         XCTAssertEqual(row.switchHint(alwaysRestart: true).contains("restart ChatGPT"), true)
         row.usage?.ordinaryUsageAllowed = nil
-        row.usageError = "Network error"
+        row.usageError = .limits("Network error")
         XCTAssertEqual(row.limitsSummary, "5h · 76% left · cached")
-        XCTAssertEqual(row.needsAttention, true)
+        XCTAssertEqual(row.warning, nil)
         let deactivated = SessionRenewalError.classify(["message": "Workspace has been deactivated"])
         XCTAssertEqual(deactivated, .workspaceDeactivated)
-        row.usageError = deactivated.localizedDescription
+        row.usageError = .classify(deactivated)
         XCTAssertEqual(row.warning, deactivated.localizedDescription)
         row.requiresSignIn = true
         XCTAssertEqual(row.limitsSummary, nil)
